@@ -1,24 +1,24 @@
 const resumoGoldService = require("./resumoGoldService");
 const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
-const s3 = new S3Client({});
+const s3 = new S3Client({ maxAttempts: 1 });
 const TEMPO_INATIVO = 15 * 60000;
 
-// Reutiliza a lista de lotes por 30 segundos; os lotes com ID por conteúdo, por 5 minutos.
+// Reutiliza os resumos por 30 segundos para evitar downloads repetidos.
 // O controller pode reutilizar a resposta completa por 2 minutos antes de chamar este service.
 const arquivosEmMemoria = new Map();
 async function lerJsonGold(chave) {
     const bucket = process.env.BUCKET_DADOS_GOLD;
     const identificacao = bucket + "/" + chave;
-    const duracao = chave.startsWith("client/lotes/") ? 5 * 60000 : 30000;
+    const duracao = 30000;
     const anterior = arquivosEmMemoria.get(identificacao);
     if (anterior && anterior.validoAte > Date.now()) return anterior.leitura;
 
     // Limita a memória e reaproveita uma leitura que já estiver em andamento.
     if (arquivosEmMemoria.size >= 60) arquivosEmMemoria.delete(arquivosEmMemoria.keys().next().value);
     const consulta = { validoAte: Date.now() + duracao };
- //mudou de 15 segundos para 90 segundos para tempo de esperar os arquivos s3 carregar antes de cancelar a tentativa
+    // Cancela uma leitura que não terminar em 10 segundos.
     consulta.leitura = s3.send(new GetObjectCommand({ Bucket: bucket, Key: chave }), {
-        abortSignal: AbortSignal.timeout(90000)
+        abortSignal: AbortSignal.timeout(10000)
     }).then(async resposta => {
         const documento = JSON.parse(await resposta.Body.transformToString());
         consulta.validoAte = Date.now() + duracao;
@@ -106,19 +106,16 @@ function servidorCritico(captura, componentes) {
     return incompleto ? null : false;
 }
 
-// verifica as capturas dos servidores na gold
+// Lê somente o resumo pequeno de cada servidor, sem baixar lotes históricos.
+// As medidas atuais ainda serão comparadas com os limites do banco.
 async function lerServidor(servidor, agora) {
     if (!process.env.BUCKET_DADOS_GOLD) throw new Error("Configure BUCKET_DADOS_GOLD.");
-    //padroniza o endereco mac e o if ve se ele realmente esta no modelo certo
     const mac = String(servidor.endereco_mac).trim().toUpperCase().replace(/-/g, ":");
     if (!/^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$/.test(mac)) throw new Error("MAC inválido no cadastro.");
-    const datas = new Set([
-        dataSaoPaulo(agora), dataSaoPaulo(agora - TEMPO_INATIVO)
-    ]);
+    const datas = new Set([dataSaoPaulo(agora), dataSaoPaulo(agora - TEMPO_INATIVO)]);
     let ultimaAtual = null;
     let ultimaMetrica = null;
     let horarioMetrica = null;
-    const lidos = new Set();
     for (const data of datas) {
         let resumo;
         try {
@@ -127,41 +124,24 @@ async function lerServidor(servidor, agora) {
             if (erro.name === "NoSuchKey" || erro.Code === "NoSuchKey") continue;
             throw erro;
         }
-        if (resumo.endereco_mac !== mac || !Array.isArray(resumo.lotes_atuais)) {
-            throw new Error("Resumo da Gold incompatível com o servidor.");
-        }
-        const chaves = [];
-        for (const lote of resumo.lotes_atuais) {
-            const prefixo = `client/lotes/maquina=${mac}/data=${data}/`;
-            if (typeof lote.chave !== "string" || !lote.chave.startsWith(prefixo)) {
-                throw new Error("Referência de lote inválida na Gold.");
+        if (resumo.endereco_mac !== mac) throw new Error("Servidor diferente no resumo da Gold.");
+        const ultima = horarioDaCaptura(resumo.ultima_coleta);
+        // Um resumo do futuro não permite afirmar qual era o estado anterior.
+        if (ultima > agora) throw new Error("Resumo posterior ao horário consultado.");
+        if (ultimaAtual === null || ultima > ultimaAtual) ultimaAtual = ultima;
+        if (!Array.isArray(resumo.recursos_estado)) continue;
+        for (const recurso of resumo.recursos_estado) {
+            const horario = horarioDaCaptura(recurso.instante);
+            if (horario > agora) throw new Error("Métrica posterior ao horário consultado.");
+            // Usa as medidas da coleta mais recente, sem misturar coletas antigas.
+            if (horarioMetrica === null || horario > horarioMetrica) {
+                horarioMetrica = horario;
+                ultimaMetrica = { metricas: [] };
             }
-            if (lidos.has(lote.chave)) continue;
-            lidos.add(lote.chave);
-            chaves.push(lote.chave);
-        }
-        // isso aqui é só pra não abrir conexões demais de
-        // uma vez, o cache é quem realmente evita reler tudo de novo depois.
-        for (let inicio = 0; inicio < chaves.length; inicio += 3) {
-            const documentos = await Promise.all(chaves.slice(inicio, inicio + 3).map(lerJsonGold));
-            for (const documento of documentos) {
-                if (documento.endereco_mac !== mac) throw new Error("Servidor diferente no lote.");
-                for (const campo of ["metricas", "processos", "containers", "eventos", "logs"]) {
-                    if (documento[campo] != null && !Array.isArray(documento[campo])) throw new Error("Capturas inválidas na Gold.");
-                    for (const captura of documento[campo] || []) {
-                        const horario = horarioDaCaptura(captura.timestamp);
-                        //ignora capturas do futuro
-                        if (horario > agora) continue;
-                        //ve se aquele é a captura mais nova
-                        if (ultimaAtual === null || horario > ultimaAtual) ultimaAtual = horario;
-                        if (campo === "metricas" && (horarioMetrica === null || horario > horarioMetrica ||
-                            (horario === horarioMetrica && String(captura.id_captura) > String(ultimaMetrica.id_captura)))) {
-                            ultimaMetrica = captura;
-                            horarioMetrica = horario;
-                        }
-                    }
-                }
-            }
+            if (horario === horarioMetrica) ultimaMetrica.metricas.push({
+                metrica: recurso.metrica, valor: recurso.valor_atual, unidade: recurso.unidade,
+                status: Number.isFinite(recurso.valor_atual) ? "ok" : "invalido"
+            });
         }
     }
     return { ultimaAtual, ultimaMetrica, horarioMetrica };

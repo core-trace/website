@@ -526,6 +526,13 @@ img, svg { display: block; max-width: 100%; }
   font-size: var(--fonte-subtitulo);
 }
 
+/* O atributo "hidden" do navegador esconde o elemento por padrão, mas a regra
+   acima (display: flex) sobrescreve esse comportamento - sem esta regra, o
+   banner aparecia na tela mesmo marcado como escondido. */
+.alerta-banner[hidden] {
+  display: none;
+}
+
 .alerta-banner--carregando {
   background: var(--cor-surface-muted);
   color: var(--cor-texto-suave);

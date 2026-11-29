@@ -1,6 +1,5 @@
 /*
- * Testes do dashboard de processos no servidor: uma única rota deve devolver
- * o período inteiro, mantendo KPIs/Top 5 no dia de referência.
+ * Testes do dashboard de processos: consultas predefinidas e personalizadas.
  * Execução: node tests/processosDashboardBackend.test.js
  */
 const assert = require("node:assert/strict");
@@ -16,6 +15,7 @@ const chamadas = {
     sinaisResumo: []
 };
 const avisos = [];
+let falharListagem = false;
 let listagensAtivas = 0;
 let maxListagensAtivas = 0;
 let lotesAtivos = 0;
@@ -32,11 +32,11 @@ function stubModulo(caminho, exports) {
     require.cache[resolvido] = modulo;
 }
 
-function amostra(tempo, pid, cpu) {
+function amostra(tempo, pid, cpu, nome = "app") {
     return {
         timestamp: tempo,
         pid,
-        nome: "app",
+        nome,
         cpu: { uso: { valor: cpu, status: "ok" } },
         memoria: { uso_percentual: { valor: 40 + cpu / 10, status: "ok" } }
     };
@@ -51,6 +51,7 @@ stubModulo("../src/models/processosModel", {
         await new Promise(resolve => setTimeout(resolve, 0));
         listagensAtivas--;
         chamadas.listar.push({ mac, data });
+        if (mac === "ERRO_LISTAGEM" && falharListagem) throw new Error("S3 indisponível");
         // Cenário separado para medir o limite de concorrência dos lotes.
         if (mac === "CONCORRENTE") {
             return Array.from({ length: 30 }, (_, indice) =>
@@ -74,7 +75,10 @@ stubModulo("../src/models/processosModel", {
         return {
             processos: [
                 amostra(`${data}T10:00:00Z`, 10, 20),
-                amostra(`${data}T11:00:00Z`, 10, 30)
+                amostra(`${data}T11:00:00Z`, 10, 30),
+                ...(data === "2026-11-27" || data === "2026-11-23"
+                    ? []
+                    : [amostra(`${data}T09:30:00Z`, 99, 5, "historico")])
             ]
         };
     },
@@ -149,8 +153,10 @@ function filtros(data, dias) {
     assert.equal(dashboard.lotesComErro, 1, "lote abortado é informado na resposta");
     assert(avisos.some(aviso => aviso.includes("2026-11-22")),
         "o lote abortado continua sendo registrado no console");
-    assert.equal(dashboard.total, 10, "as amostras dos lotes bons voltam na resposta");
+    assert.equal(dashboard.total, 13, "total conta todas as amostras carregadas");
     assert.equal(dashboard.processos.length, 10);
+    assert(dashboard.processos.every(processo => processo.nome === "app"),
+        "a resposta inclui apenas históricos dos processos exibidos no Top 5");
     assert.equal(dashboard.data, "2026-11-27", "KPIs ficam no dia de referência");
     assert.equal(chamadas.resumo.at(-1).data, "2026-11-27");
     assert.equal(dashboard.kpis.picoCpu.valor, 88, "pico da Gold é preservado");
@@ -164,6 +170,48 @@ function filtros(data, dias) {
         "leitura de lote recebe o sinal de prazo total");
     assert(chamadas.sinaisResumo.every(sinal => sinal instanceof AbortSignal),
         "resumo Gold recebe o sinal de prazo total");
+
+    const resumosAntesDoPersonalizado = chamadas.resumo.length;
+    const dashboardPersonalizado = await service.obterDashboard({
+        ...filtros("2026-11-27", 2),
+        inicio: "2026-11-26T10:30:00.000Z",
+        fim: "2026-11-27T10:30:00.000Z"
+    });
+    assert.equal(dashboardPersonalizado.total, 2,
+        "o intervalo personalizado inclui apenas capturas entre início e fim");
+    assert.equal(dashboardPersonalizado.kpis.picoCpu.valor, 30,
+        "o KPI de CPU consolida o pico do intervalo completo");
+    assert.equal(dashboardPersonalizado.kpis.picoMemoria.valor, 43,
+        "o KPI de memória consolida o pico do intervalo completo");
+    assert.equal(dashboardPersonalizado.top5Recursos.length, 1);
+    assert.equal(dashboardPersonalizado.top5Recursos[0].nome, "app");
+    assert.equal(dashboardPersonalizado.top5Recursos[0].cpuMax, 30,
+        "o ranking consolida máximos de todos os dias selecionados");
+    assert.equal(dashboardPersonalizado.processos.length, 2,
+        "os gráficos recebem somente capturas dentro do intervalo selecionado");
+    assert.equal(dashboardPersonalizado.data, "2026-11-27");
+    assert.equal(chamadas.resumo.length, resumosAntesDoPersonalizado,
+        "o intervalo personalizado calcula KPIs pelas capturas, sem usar um resumo diário");
+
+    const chamadasAntesProgressivo = chamadas.listar.filter(
+        chamada => chamada.mac === "PROGRESSIVO"
+    ).length;
+    await service.carregarAmostrasPeriodo("PROGRESSIVO", ["2026-11-27"]);
+    assert.equal(
+        chamadas.listar.filter(chamada => chamada.mac === "PROGRESSIVO").length -
+            chamadasAntesProgressivo,
+        1,
+        "a primeira etapa da carga progressiva consulta apenas o dia recente"
+    );
+    await service.carregarAmostrasPeriodo(
+        "PROGRESSIVO", service.datasDoPeriodo("2026-11-27", 7)
+    );
+    assert.equal(
+        chamadas.listar.filter(chamada => chamada.mac === "PROGRESSIVO").length -
+            chamadasAntesProgressivo,
+        7,
+        "a etapa completa reaproveita o dia recente e consulta só os seis restantes"
+    );
 
     // Muitos lotes no mesmo dia: a leitura precisa respeitar o limite global.
     maxLotesAtivos = 0;
@@ -186,7 +234,25 @@ function filtros(data, dias) {
     const semDia = await service.obterDashboard(filtros("2026-11-24", 3));
     assert.equal(semDia.data, "2026-11-23", "dia sem captura usa o mais recente com dados");
     assert.equal(semDia.total, 2, "o lote abortado de 22 não entra no fallback");
+    assert.equal(semDia.processos.length, 2,
+        "o histórico do gráfico só inclui processos do Top 5 do dia de referência");
     assert.equal(chamadas.resumo.at(-1).data, "2026-11-23");
+
+    falharListagem = true;
+    const erroListagem = await service.carregarAmostrasPeriodo(
+        "ERRO_LISTAGEM", ["2026-11-27"]
+    );
+    assert.equal(erroListagem.diasComErro, 1,
+        "falhas ao listar no S3 são diferenciadas de dias sem captura");
+    assert.equal(erroListagem.diasSemDados, 0,
+        "falhas de listagem não são classificadas como ausência de dados");
+    assert.equal(erroListagem.amostras.length, 0);
+    falharListagem = false;
+    const novaTentativa = await service.carregarAmostrasPeriodo(
+        "ERRO_LISTAGEM", ["2026-11-27"]
+    );
+    assert.equal(novaTentativa.amostras.length, 2,
+        "resposta parcial com falha S3 não fica em cache");
 
     const umDia = await service.carregarAmostras("aa:bb", "2026-11-27");
     assert.equal(umDia.length, 2, "rota /dados continua funcionando com um dia");
@@ -201,9 +267,38 @@ function filtros(data, dias) {
         query: { mac: "AA:BB", data: "2026-11-27", dias: "7", empresa: "1", usuario: "1" }
     }, res);
     assert.equal(status, 200);
-    assert.equal(corpo.total, 10, "a rota devolve o período inteiro em uma resposta");
+    assert.equal(corpo.total, 13, "total representa todas as amostras do período");
+    assert.equal(corpo.processos.length, 10,
+        "a rota devolve os históricos necessários aos gráficos do Top 5");
     assert.equal(corpo.dias, 7);
     assert.equal(corpo.lotesComErro, 1);
+
+    await controller.obterDashboard({
+        query: {
+            mac: "AA:BB",
+            data: "2026-11-27",
+            dias: "2",
+            inicio: "2026-11-26T10:30:00.000Z",
+            fim: "2026-11-27T10:30:00.000Z",
+            empresa: "1",
+            usuario: "1"
+        }
+    }, res);
+    assert.equal(status, 200);
+    assert.equal(corpo.total, 2, "a rota encaminha o intervalo personalizado ao service");
+    assert.equal(corpo.kpis.picoCpu.valor, 30);
+
+    await controller.obterDashboard({
+        query: {
+            mac: "AA:BB",
+            data: "2026-11-27",
+            dias: "2",
+            inicio: "2026-11-26T10:30:00.000Z",
+            empresa: "1",
+            usuario: "1"
+        }
+    }, res);
+    assert.equal(status, 400, "início sem fim é rejeitado");
 
     await controller.obterDashboard({
         query: { mac: "AA:BB", data: "2026-11-27", dias: "1", empresa: "1", usuario: "1" }

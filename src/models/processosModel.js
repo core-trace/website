@@ -4,6 +4,8 @@ const {
     GetObjectCommand
 } = require("@aws-sdk/client-s3");
 
+// Este model só conhece os caminhos Gold; decisões sobre dados parciais e cache
+// ficam no service, que consome estas operações.
 const s3 = new S3Client({
     region: process.env.AWS_REGION || "us-east-1"
 });
@@ -12,6 +14,18 @@ const BUCKET = process.env.BUCKET_DADOS_GOLD || "bucket-coretrace";
 
 const PREFIXO_LOTES = "client/lotes/";
 const PREFIXO_RESUMOS = "client/resumos/";
+
+const TEMPO_LIMITE_S3_MS = 90 * 1000;
+
+// Cada operação tem prazo próprio e também respeita o cancelamento da dashboard.
+function opcoesS3(sinal = null) {
+    const timeout = AbortSignal.timeout(TEMPO_LIMITE_S3_MS);
+    return {
+        abortSignal: sinal
+            ? AbortSignal.any([timeout, sinal])
+            : timeout
+    };
+}
 
 function normalizarMac(enderecoMac) {
     return String(enderecoMac || "").trim().toUpperCase();
@@ -79,6 +93,7 @@ async function listarLotesDoDia(enderecoMac, data, sinal = null) {
     const chaves = [];
     let token;
 
+    // O token permite percorrer prefixos que tenham mais de uma página de objetos.
     do {
         const resposta = await s3.send(
             new ListObjectsV2Command({
@@ -103,6 +118,7 @@ async function listarLotesDoDia(enderecoMac, data, sinal = null) {
  * Busca o conteúdo JSON de um lote específico.
  */
 async function buscarConteudoLote(chave, sinal = null) {
+    // Não captura erros aqui: o service precisa contar e expor falhas por lote.
     const resposta = await s3.send(
         new GetObjectCommand({ Bucket: BUCKET, Key: chave }),
         opcoesS3(sinal)

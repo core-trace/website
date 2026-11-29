@@ -4,15 +4,26 @@
     // ------------------------------------------------------------------
     const filtroServidor = document.getElementById("filtro-servidor");
     const filtroPeriodo = document.getElementById("periodo-graficos-processos");
+    const painelPeriodoPersonalizado = document.getElementById("periodo-personalizado");
+    const dataInicioPersonalizado = document.getElementById("data-inicio-personalizado");
+    const horaInicioPersonalizado = document.getElementById("hora-inicio-personalizado");
+    const dataFimPersonalizado = document.getElementById("data-fim-personalizado");
+    const horaFimPersonalizado = document.getElementById("hora-fim-personalizado");
+    const erroPeriodoPersonalizado = document.getElementById("periodo-personalizado-erro");
+    const aplicarPeriodoPersonalizado = document.getElementById("aplicar-periodo-personalizado");
+    const cancelarPeriodoPersonalizado = document.getElementById("cancelar-periodo-personalizado");
     const tbodyTop5Recursos = document.getElementById("tbody-top5-recursos");
 
     // KPIs
     const kpiLoop = document.getElementById("kpi-loop");
     const kpiLoopSub = document.getElementById("kpi-loop-sub");
+    const kpiLoopRotulo = document.getElementById("kpi-loop-rotulo");
     const kpiMemoria = document.getElementById("kpi-pico-memoria");
     const kpiMemoriaSub = document.getElementById("kpi-pico-memoria-sub");
+    const kpiMemoriaRotulo = document.getElementById("kpi-pico-memoria-rotulo");
     const kpiCpu = document.getElementById("kpi-pico-cpu");
     const kpiCpuSub = document.getElementById("kpi-pico-cpu-sub");
+    const kpiCpuRotulo = document.getElementById("kpi-pico-cpu-rotulo");
 
     const cardsKpi = {
         loop: document.getElementById("kpi-card-loop"),
@@ -20,10 +31,8 @@
         cpu: document.getElementById("kpi-card-pico-cpu")
     };
 
-    // Meta chips do histórico
+    // Identificação do processo exibido no histórico
     const metaProcesso = document.getElementById("meta-processo");
-    const metaUsuario = document.getElementById("meta-usuario");
-    const metaStatus = document.getElementById("meta-status");
 
     // Banner de alerta
     const alertaBanner = document.getElementById("alerta-banner");
@@ -32,8 +41,21 @@
     // Valores dos gráficos
     const cpuValor = document.getElementById("grafico-cpu-valor");
     const cpuCaption = document.getElementById("grafico-cpu-caption");
+    const referenciasCpu = document.getElementById("grafico-cpu-referencias");
+    const ancoraSerieCpu = document.getElementById("ancora-serie-cpu");
+    const ancoraMediaCpu = document.getElementById("ancora-media-cpu");
+    const valorMediaCpu = document.getElementById("valor-media-cpu");
+    const ancoraPicoCpu = document.getElementById("ancora-pico-cpu");
+    const valorPicoCpu = document.getElementById("valor-pico-cpu");
     const memoriaValor = document.getElementById("grafico-memoria-valor");
     const memoriaCaption = document.getElementById("grafico-memoria-caption");
+    const referenciasMemoria = document.getElementById("grafico-memoria-referencias");
+    const ancoraSerieMemoria = document.getElementById("ancora-serie-memoria");
+    const ancoraMediaMemoria = document.getElementById("ancora-media-memoria");
+    const valorMediaMemoria = document.getElementById("valor-media-memoria");
+    const ancoraPicoMemoria = document.getElementById("ancora-pico-memoria");
+    const valorPicoMemoria = document.getElementById("valor-pico-memoria");
+    const ancoraReinicioMemoria = document.getElementById("ancora-reinicio-memoria");
 
     // Comparativo de momentos
     const momentoA = document.getElementById("momento-a");
@@ -50,15 +72,18 @@
     let graficoMemoria = null;
     let processosDoDia = [];
     let kpisDoDia = null;
+    let dataReferenciaDashboard = "";
     let servidorSelecionado = "";
     let dataSelecionada = "";
+    let intervaloPersonalizado = null;
+    let periodoAnteriorPersonalizado = Number(filtroPeriodo.value);
     // TEMPORÁRIO: force uma data específica para validar com AWS.
     // Comente esta linha para voltar ao comportamento padrão (dia atual).
-    let momentoASelecionado = null;
-    let momentoBSelecionado = null;
-    // Em minutos. null = sem recorte (todos os pontos disponíveis).
-    let periodoAtual = 43200;
+    // O período inicial acompanha a opção selecionada no HTML.
+    let periodoAtual = Number(filtroPeriodo.value);
     let processoEmFoco = null;
+    let variacaoNoBannerAtiva = false;
+    let variacoesDoProcessoAtual = { cpu: null, memoria: null };
 
     // O período inteiro é buscado em uma única chamada ao backend.
     const DIAS_HISTORICO = 7;
@@ -92,15 +117,34 @@
             return dataIso;
         }
     }
+
+    function formatoDataHoraDoFiltro(instante) {
+        if (!Number.isFinite(instante)) return "--";
+        return new Intl.DateTimeFormat("pt-BR", {
+            timeZone: "America/Sao_Paulo",
+            day: "2-digit",
+            month: "2-digit",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit"
+        }).format(new Date(instante));
+    }
+
+    function renderizarComparativoPeriodo(inicio, fim) {
+        definirTexto(momentoA, formatoDataHoraDoFiltro(inicio));
+        definirTexto(momentoB, formatoDataHoraDoFiltro(fim));
+    }
     function mesmoDiaSaoPaulo(instanteA, instanteB) {
-        const opcoes = {
+        return dataSaoPaulo(instanteA) === dataSaoPaulo(instanteB);
+    }
+
+    function dataSaoPaulo(instante) {
+        return new Date(instante).toLocaleDateString("en-CA", {
             timeZone: "America/Sao_Paulo",
             year: "numeric",
             month: "2-digit",
             day: "2-digit"
-        };
-        return new Date(instanteA).toLocaleDateString("en-CA", opcoes) ===
-            new Date(instanteB).toLocaleDateString("en-CA", opcoes);
+        });
     }
 
     let dataHojeDoServidor = null;
@@ -111,11 +155,101 @@
         });
     }
 
+    function adicionarDiasNaData(data, quantidade) {
+        const instante = new Date(`${data}T12:00:00Z`);
+        instante.setUTCDate(instante.getUTCDate() + quantidade);
+        return instante.toISOString().slice(0, 10);
+    }
+
+    function diaEmMilissegundos(data) {
+        const partes = String(data || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (!partes) return NaN;
+        const instante = Date.UTC(
+            Number(partes[1]),
+            Number(partes[2]) - 1,
+            Number(partes[3])
+        );
+        return new Date(instante).toISOString().slice(0, 10) === data
+            ? instante
+            : NaN;
+    }
+
+    // Converte a hora escolhida no calendário de São Paulo em um instante UTC.
+    function instanteSaoPaulo(data, hora) {
+        const diaMs = diaEmMilissegundos(data);
+        const partesHora = String(hora || "").match(/^(\d{2}):(\d{2})$/);
+        if (!Number.isFinite(diaMs) || !partesHora) return NaN;
+
+        const paredeComoUtc = diaMs +
+            Number(partesHora[1]) * 60 * 60000 +
+            Number(partesHora[2]) * 60000;
+        let instante = paredeComoUtc;
+        const formato = new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/Sao_Paulo",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hourCycle: "h23"
+        });
+
+        for (let tentativa = 0; tentativa < 2; tentativa++) {
+            const valores = {};
+            formato.formatToParts(new Date(instante)).forEach(parte => {
+                if (parte.type !== "literal") valores[parte.type] = Number(parte.value);
+            });
+            const representadoComoUtc = Date.UTC(
+                valores.year,
+                valores.month - 1,
+                valores.day,
+                valores.hour,
+                valores.minute,
+                valores.second
+            );
+            instante = paredeComoUtc - (representadoComoUtc - instante);
+        }
+
+        const verificado = {};
+        formato.formatToParts(new Date(instante)).forEach(parte => {
+            if (parte.type !== "literal") verificado[parte.type] = parte.value;
+        });
+        const horaVerificada = `${verificado.hour}:${verificado.minute}`;
+        const dataVerificada = `${verificado.year}-${verificado.month}-${verificado.day}`;
+        return horaVerificada === hora && dataVerificada === data
+            ? instante
+            : NaN;
+    }
+
+    function definirErroPeriodoPersonalizado(mensagem) {
+        erroPeriodoPersonalizado.textContent = mensagem;
+        erroPeriodoPersonalizado.hidden = !mensagem;
+    }
+
+    function abrirPainelPeriodoPersonalizado() {
+        definirErroPeriodoPersonalizado("");
+        if (intervaloPersonalizado) {
+            dataInicioPersonalizado.value = intervaloPersonalizado.dataInicio;
+            horaInicioPersonalizado.value = intervaloPersonalizado.horaInicio;
+            dataFimPersonalizado.value = intervaloPersonalizado.dataFim;
+            horaFimPersonalizado.value = intervaloPersonalizado.horaFim;
+        } else {
+            const dataFim = dataHojeSaoPaulo();
+            dataInicioPersonalizado.value = adicionarDiasNaData(dataFim, -6);
+            horaInicioPersonalizado.value = "00:00";
+            dataFimPersonalizado.value = dataFim;
+            horaFimPersonalizado.value = "23:59";
+        }
+        painelPeriodoPersonalizado.hidden = false;
+    }
+
     /**
-     * Recorte dos gráficos: últimos N minutos a partir da última captura do dia.
-     * Null significa dia inteiro. Os KPIs e a tabela não usam este limite.
+     * Recorta gráficos predefinidos a partir da última captura.
+     * No período personalizado, a API já entrega as capturas dentro dos limites.
      */
     function limiteDoPeriodo() {
+        if (intervaloPersonalizado) return null;
         if (periodoAtual == null) return null;
         const instantes = processosDoDia
             .map(p => Date.parse(p.timestamp))
@@ -161,9 +295,29 @@
         return `${Math.round(numero / (1024 ** 2))} MiB`;
     }
 
+    function formatarDuracao(milissegundos) {
+        const duracao = Number(milissegundos);
+        if (!Number.isFinite(duracao) || duracao < 0) return "--";
+
+        let segundos = Math.floor(duracao / 1000);
+        const dias = Math.floor(segundos / 86400);
+        segundos %= 86400;
+        const horas = Math.floor(segundos / 3600);
+        segundos %= 3600;
+        const minutos = Math.floor(segundos / 60);
+        segundos %= 60;
+
+        const partes = [];
+        if (dias > 0) partes.push(`${dias} d`);
+        if (horas > 0) partes.push(`${horas} h`);
+        if (minutos > 0) partes.push(`${minutos} min`);
+        if (segundos > 0 || partes.length === 0) partes.push(`${segundos} s`);
+        return partes.join(" ");
+    }
+
     function identidadeProcesso(item) {
         if (!item || !item.nome) return "processo não identificado";
-        return `${item.nome} (PID ${item.pid != null ? item.pid : "--"})`;
+        return `${item.nome} (PID ${item.pid || "--"})`;
     }
 
     // O pico da Gold é do dia inteiro; só faz sentido marcá-lo se for o processo aberto.
@@ -209,12 +363,32 @@
     }
 
     function mostrarErro(mensagem) {
+        alertaBanner.classList.remove("alerta-banner--carregando");
+        alertaTexto.textContent = mensagem;
+        alertaBanner.hidden = false;
+    }
+
+    function atualizarBannerVariacao() {
+        if (!variacaoNoBannerAtiva) return;
+
+        const variacoes = [
+            `CPU: ${formatarRotuloVariacao(variacoesDoProcessoAtual.cpu, true)}`,
+            `RAM: ${formatarRotuloVariacao(variacoesDoProcessoAtual.memoria, true)}`
+        ];
+
+        const processo = processoEmFoco ? `${identidadeProcesso(processoEmFoco)} — ` : "";
+        mostrarErro(`Variação de ${processo}${variacoes.join(" · ")}.`);
+    }
+
+    function mostrarStatusHistorico(mensagem) {
+        alertaBanner.classList.add("alerta-banner--carregando");
         alertaTexto.textContent = mensagem;
         alertaBanner.hidden = false;
     }
 
     function esconderErro() {
         alertaBanner.hidden = true;
+        alertaBanner.classList.remove("alerta-banner--carregando");
     }
 
     function limparTabela() {
@@ -223,12 +397,17 @@
 
     function limparGraficos() {
         processoEmFoco = null;
+        variacoesDoProcessoAtual = { cpu: null, memoria: null };
+        limparReferenciasCpu();
+        limparReferenciasMemoria();
+        atualizarBannerVariacao();
         definirTexto(cpuValor, "--");
         definirTexto(cpuCaption, "--");
         definirTexto(memoriaValor, "--");
         definirTexto(memoriaCaption, "--");
-        atualizarGrafico("grafico-cpu-area", [], "CPU", COR_GRAFICO.cpu);
-        atualizarGrafico("grafico-memoria-area", [], "RAM", COR_GRAFICO.memoria);
+        renderizarComparativoPeriodo(NaN, NaN);
+        atualizarGraficoCpu([], "CPU", 1);
+        atualizarGraficoMemoria([], [], "RAM", 1);
     }
 
     // ------------------------------------------------------------------
@@ -258,6 +437,108 @@
             hour: "2-digit",
             minute: "2-digit"
         });
+    }
+
+    const PASSO_EIXO_POR_PERIODO = {
+        60: 15,
+        360: 60,
+        1440: 240,
+        10080: 1440
+    };
+    const PASSOS_EIXO_DISPONIVEIS = [
+        1, 2, 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720,
+        1440, 2880, 4320, 7200, 10080
+    ];
+
+    // Mantém rótulos em intervalos regulares e adapta o passo se houver pouca captura.
+    function passoEixoX(inicio, fim, passoMinutosBase) {
+        if (!Number.isFinite(inicio) || !Number.isFinite(fim)) return null;
+
+        const duracaoMinutos = Math.max(0, (fim - inicio) / 60000);
+        const periodo = Number(periodoAtual);
+        const passoDoFiltro = PASSO_EIXO_POR_PERIODO[periodo];
+        const periodoQuaseCompleto = periodo > 0 &&
+            duracaoMinutos >= periodo * 0.75;
+
+        if (periodoQuaseCompleto && passoDoFiltro) return passoDoFiltro * 60000;
+
+        const alvoMinutos = duracaoMinutos > 0
+            ? duracaoMinutos / 5
+            : Math.max(1, Number(passoMinutosBase) || 1);
+        const passoMinutos = PASSOS_EIXO_DISPONIVEIS.find(
+            passo => passo >= alvoMinutos
+        ) || PASSOS_EIXO_DISPONIVEIS[PASSOS_EIXO_DISPONIVEIS.length - 1];
+        return passoMinutos * 60000;
+    }
+
+    function atualizarTooltipGrafico({ chart, tooltip }) {
+        const container = chart.canvas.parentNode;
+        let elemento = container.querySelector(".processos-tooltip-grafico");
+        if (!elemento) {
+            elemento = document.createElement("div");
+            elemento.className = "processos-tooltip-grafico";
+            container.appendChild(elemento);
+        }
+
+        if (!tooltip || tooltip.opacity === 0) {
+            elemento.style.opacity = "0";
+            elemento.style.visibility = "hidden";
+            return;
+        }
+
+        elemento.replaceChildren();
+        if (tooltip.title && tooltip.title.length > 0) {
+            const titulo = document.createElement("div");
+            titulo.className = "processos-tooltip-grafico__titulo";
+            titulo.textContent = tooltip.title.join("\n");
+            elemento.appendChild(titulo);
+        }
+
+        const corpo = document.createElement("div");
+        corpo.className = "processos-tooltip-grafico__corpo";
+        (tooltip.body || []).forEach((item, indice) => {
+            const linha = document.createElement("div");
+            linha.className = "processos-tooltip-grafico__item";
+
+            const cor = tooltip.labelColors && tooltip.labelColors[indice];
+            if (cor) {
+                const marcador = document.createElement("span");
+                marcador.className = "processos-tooltip-grafico__marcador";
+                const corFundo = Array.isArray(cor.backgroundColor)
+                    ? cor.backgroundColor[0]
+                    : cor.backgroundColor;
+                marcador.style.backgroundColor = corFundo || "transparent";
+                linha.appendChild(marcador);
+            }
+
+            const texto = document.createElement("div");
+            texto.className = "processos-tooltip-grafico__texto";
+            for (const conteudo of [
+                ...(item.before || []),
+                ...(item.lines || []),
+                ...(item.after || [])
+            ]) {
+                const paragrafo = document.createElement("div");
+                paragrafo.textContent = conteudo;
+                texto.appendChild(paragrafo);
+            }
+            linha.appendChild(texto);
+            corpo.appendChild(linha);
+        });
+        elemento.appendChild(corpo);
+
+        const margem = 12;
+        const larguraMaxima = Math.max(0, container.clientWidth - elemento.offsetWidth);
+        let esquerda = tooltip.caretX + margem;
+        if (esquerda > larguraMaxima) esquerda = tooltip.caretX - elemento.offsetWidth - margem;
+        elemento.style.left = `${Math.max(0, Math.min(esquerda, larguraMaxima))}px`;
+
+        const alturaMaxima = Math.max(0, container.clientHeight - elemento.offsetHeight);
+        let topo = tooltip.caretY + margem;
+        if (topo > alturaMaxima) topo = tooltip.caretY - elemento.offsetHeight - margem;
+        elemento.style.top = `${Math.max(0, Math.min(topo, alturaMaxima))}px`;
+        elemento.style.opacity = "1";
+        elemento.style.visibility = "visible";
     }
 
     function pontosDoGrafico(pontos) {
@@ -382,10 +663,107 @@
     }
 
     /**
-     * Barras empilhadas da distribuição temporal de CPU. Cada segmento é a
-     * proporção do tempo observado em uma faixa; os dados vêm da Etapa 2.
+     * As linhas horizontais resumem o histórico; os marcadores verticais mantêm
+     * o horário real de picos e reinícios. O tooltip associa eventos ao bucket.
      */
-    function atualizarGraficoCpu(distribuicao, rotulo, fator = 1) {
+    function desenharMarcadoresEventos(grafico, eventos) {
+        const { chartArea, ctx, scales } = grafico;
+        if (!chartArea || !ctx || !scales.x) return;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(
+            chartArea.left,
+            chartArea.top,
+            chartArea.right - chartArea.left,
+            chartArea.bottom - chartArea.top
+        );
+        ctx.clip();
+        for (const evento of eventos) {
+            if (evento.tipo === "variacao") continue;
+
+            const x = scales.x.getPixelForValue(evento.tempo);
+            if (!Number.isFinite(x) || x < chartArea.left || x > chartArea.right) continue;
+
+            const cor = evento.origem === "cpu"
+                ? COR_GRAFICO.cpu
+                : evento.origem === "memoria"
+                    ? COR_GRAFICO.memoria
+                    : "#59636e";
+            if (evento.tipo === "pico" && scales.y && Number.isFinite(evento.valor)) {
+                const y = scales.y.getPixelForValue(evento.valor);
+                if (!Number.isFinite(y) || y < chartArea.top || y > chartArea.bottom) continue;
+                const raioMarcador = 5;
+                ctx.setLineDash([]);
+                ctx.strokeStyle = cor;
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.moveTo(x, chartArea.bottom);
+                ctx.lineTo(x, Math.min(chartArea.bottom, y + raioMarcador));
+                ctx.stroke();
+                ctx.fillStyle = cor;
+                ctx.beginPath();
+                // O marcador fica recortado à área do gráfico, mesmo próximo aos limites.
+                ctx.arc(x, y, raioMarcador, 0, Math.PI * 2);
+                ctx.fill();
+                continue;
+            }
+
+            ctx.beginPath();
+            ctx.setLineDash(
+                evento.tipo === "pico" ? [] :
+                    evento.tipo === "reinicio" ? [3, 4] : [5, 3]
+            );
+            ctx.strokeStyle = cor;
+            ctx.lineWidth = 1.5;
+            ctx.moveTo(x, chartArea.top);
+            ctx.lineTo(x, chartArea.bottom);
+            ctx.stroke();
+
+            ctx.setLineDash([]);
+            ctx.fillStyle = cor;
+            ctx.beginPath();
+            ctx.arc(x, chartArea.top + 4, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.restore();
+    }
+
+    // Padroniza a data, o recurso e o tipo para que gráficos e tooltips usem o mesmo formato.
+    function normalizarEventosGrafico(eventos) {
+        return (Array.isArray(eventos) ? eventos : [])
+            .map(evento => ({
+                tempo: typeof evento.tempo === "number" ? evento.tempo : Date.parse(evento.tempo),
+                rotulo: evento.rotulo,
+                origem: evento.origem || "reinicio",
+                tipo: evento.tipo || "reinicio",
+                valor: evento.valor == null ? null : Number(evento.valor)
+            }))
+            .filter(evento => Number.isFinite(evento.tempo) && evento.rotulo)
+            .sort((a, b) => a.tempo - b.tempo);
+    }
+
+    // Como cada ponto representa um intervalo, associa o evento ao bucket que contém seu horário.
+    // Para uma série de um único instante, não há intervalo; nesse caso compara o horário exato.
+    function notificacoesNoIntervalo(eventos, ponto) {
+        if (!ponto) return [];
+        const inicio = ponto.inicio != null ? ponto.inicio : ponto.x;
+        const fim = ponto.fim != null ? ponto.fim : ponto.x;
+        return eventos
+            .filter(evento =>
+                evento.tempo >= inicio &&
+                (evento.tempo < fim || (inicio === fim && evento.tempo === inicio))
+            )
+            .map(evento => `Evento: ${evento.rotulo}`);
+    }
+
+    /**
+     * Plota a série de CPU, sua média no período e eventos com horário real.
+     * Eventos permanecem em timestamps brutos para não perder precisão na agregação.
+     */
+    function atualizarGraficoCpu(
+        pontos, rotulo, passoMinutos, resumo = null, eventos = []
+    ) {
         if (typeof Chart === "undefined") return;
 
         const canvas = document.getElementById("grafico-cpu-area");
@@ -396,98 +774,160 @@
             graficoCpu = null;
         }
 
-        const buckets = Array.isArray(distribuicao) ? distribuicao : [];
-        const labels = buckets.map(bucket => bucket.inicio);
-        const inicioGrafico = buckets.length > 0 ? buckets[0].inicio : null;
-        const fimGrafico = buckets.length > 0 ? buckets[buckets.length - 1].fim : null;
-        const maisDeUmDia = inicioGrafico != null && fimGrafico != null &&
-            (fimGrafico - inicioGrafico) >= 86400000;
-        const ordemFaixas = ProcessosAgregacao.FAIXAS_CPU;
+        // Chart.js recebe pontos numéricos; os limites originais do bucket ficam no ponto
+        // para formatar o tooltip e localizar eventos dentro do intervalo correto.
+        const serie = (Array.isArray(pontos) ? pontos : [])
+            .map(ponto => {
+                const x = typeof ponto.t === "number" ? ponto.t : Date.parse(ponto.t);
+                const y = ponto.v == null || !Number.isFinite(Number(ponto.v))
+                    ? null
+                    : Number(ponto.v);
+                return {
+                    x,
+                    y,
+                    t: ponto.t,
+                    quantidade: Number(ponto.quantidade) || 0,
+                    inicio: ponto.inicio,
+                    fim: ponto.fim
+                };
+            })
+            .filter(ponto => Number.isFinite(ponto.x))
+            .sort((a, b) => a.x - b.x);
+        const eventosValidos = normalizarEventosGrafico(eventos);
+        const inicio = serie.length > 0
+            ? Math.min(...serie.map(ponto => ponto.inicio != null ? ponto.inicio : ponto.x))
+            : null;
+        const fim = serie.length > 0
+            ? Math.max(...serie.map(ponto => ponto.fim != null ? ponto.fim : ponto.x))
+            : null;
+        const mesmoInstante = inicio != null && inicio === fim;
+        const maisDeUmDia = inicio != null && fim != null && (fim - inicio) >= 86400000;
+        const margemEixo = Math.max(30000, (Number(passoMinutos) || 1) * 30000);
+        const passoTicksX = passoEixoX(inicio, fim, passoMinutos);
+        const possuiLeituras = serie.some(ponto => ponto.y != null);
+        const mediaIntervalo = possuiLeituras && resumo && Number.isFinite(resumo.media)
+            ? resumo.media
+            : null;
+        const maiorValor = Math.max(
+            ...serie.map(ponto => ponto.y == null ? 0 : ponto.y),
+            mediaIntervalo == null ? 0 : mediaIntervalo,
+            resumo && resumo.pico && Number.isFinite(resumo.pico.valor)
+                ? resumo.pico.valor
+                : 0
+        );
+        const maximoY = Math.max(100, Math.ceil(maiorValor / 25) * 25);
+        const pluginReferenciasCpu = {
+            id: "processosCpuReferencias",
+            beforeDatasetsDraw(chart) {
+                if (!possuiLeituras) return;
+                const { chartArea, ctx, scales } = chart;
+                if (!chartArea || !ctx || !scales.y) return;
 
-        const datasets = ordemFaixas.map(chave => ({
-            label: FAIXAS_CPU_VISUAL[chave].rotulo,
-            faixa: chave,
-            data: buckets.map(bucket => bucket.proporcoes
-                ? Number(bucket.proporcoes[chave] || 0) * 100
-                : null),
-            backgroundColor: FAIXAS_CPU_VISUAL[chave].cor,
-            borderColor: "#ffffff",
-            borderWidth: 1,
-            borderSkipped: false,
-            barPercentage: 1,
-            categoryPercentage: 0.95
-        }));
+                const referenciasDesenho = [
+                    ...(mediaIntervalo == null ? [] : [[mediaIntervalo, "#59636e", [6, 4]]])
+                ];
+                ctx.save();
+                for (const [valor, cor, tracejado] of referenciasDesenho) {
+                    const y = scales.y.getPixelForValue(valor);
+                    ctx.beginPath();
+                    ctx.setLineDash(tracejado);
+                    ctx.strokeStyle = cor;
+                    ctx.lineWidth = 1.5;
+                    ctx.moveTo(chartArea.left, y);
+                    ctx.lineTo(chartArea.right, y);
+                    ctx.stroke();
+                }
+                ctx.restore();
+            },
+            afterDatasetsDraw(chart) {
+                desenharMarcadoresEventos(chart, eventosValidos);
+            }
+        };
 
         graficoCpu = new Chart(canvas, {
-            type: "bar",
-            data: { labels, datasets },
+            type: "line",
+            data: {
+                datasets: [{
+                    label: "Uso médio de CPU",
+                    data: serie,
+                    borderColor: COR_GRAFICO.cpu,
+                    backgroundColor: COR_GRAFICO.cpu,
+                    borderWidth: 2.5,
+                    pointRadius: 0,
+                    pointHoverRadius: 4,
+                    tension: 0,
+                    spanGaps: false
+                }]
+            },
+            plugins: [pluginReferenciasCpu],
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
                 animation: false,
                 locale: "pt-BR",
-                interaction: { mode: "index", intersect: false },
+                interaction: { mode: "nearest", intersect: false, axis: "x" },
                 plugins: {
-                    legend: {
-                        display: true,
-                        position: "top",
-                        align: "start",
-                        labels: {
-                            usePointStyle: true,
-                            pointStyle: "rect",
-                            boxWidth: 10,
-                            boxHeight: 10,
-                            padding: 12,
-                            color: COR_TEXTO_GRAFICO,
-                            font: FONTE_GRAFICO
-                        }
-                    },
+                    legend: { display: false },
                     tooltip: {
+                        enabled: false,
+                        external: atualizarTooltipGrafico,
                         titleFont: { size: 13, family: "Poppins" },
                         bodyFont: { size: 12, family: "Poppins" },
                         padding: 10,
-                        filter: item => item.parsed && item.parsed.y > 0,
+                        filter: item => item.parsed && item.parsed.y != null,
                         callbacks: {
                             title: itens => {
                                 if (!itens || itens.length === 0) return "";
-                                const bucket = buckets[itens[0].dataIndex];
-                                if (!bucket) return "";
-                                const inicio = formatoBrasileiro(new Date(bucket.inicio).toISOString());
-                                const fim = maisDeUmDia || !mesmoDiaSaoPaulo(bucket.inicio, bucket.fim)
-                                    ? formatoBrasileiro(new Date(bucket.fim).toISOString())
-                                    : horarioGrafico(bucket.fim);
-                                return `${inicio} – ${fim}`;
+                                const ponto = serie[itens[0].dataIndex];
+                                if (!ponto) return "";
+                                const inicioPonto = ponto.inicio != null ? ponto.inicio : ponto.x;
+                                const fimPonto = ponto.fim != null ? ponto.fim : ponto.x;
+                                const inicioTexto = maisDeUmDia
+                                    ? formatoBrasileiro(new Date(inicioPonto).toISOString())
+                                    : horarioGrafico(inicioPonto);
+                                const fimTexto = maisDeUmDia
+                                    ? formatoBrasileiro(new Date(fimPonto).toISOString())
+                                    : horarioGrafico(fimPonto);
+                                return `${inicioTexto} – ${fimTexto}`;
                             },
                             label: contexto => {
-                                const bucket = buckets[contexto.dataIndex];
-                                if (!bucket || !bucket.proporcoes) return "Sem dados no intervalo";
-
-                                const faixa = contexto.dataset.faixa;
+                                const ponto = serie[contexto.dataIndex];
+                                if (!ponto || ponto.y == null) return "Sem leitura válida no intervalo";
                                 return [
-                                    `Faixa: ${FAIXAS_CPU_VISUAL[faixa].rotulo}`,
-                                    `Proporção: ${formatarPercentual(bucket.proporcoes[faixa] * 100)} do tempo observado`,
-                                    `Tempo na faixa: ${formatarDuracao(bucket.temposMs[faixa])}`,
-                                    `Total observado: ${formatarDuracao(bucket.observadoMs)}`
+                                    `CPU média: ${formatarPercentual(ponto.y)}`,
+                                    `${ponto.quantidade} leituras válidas no intervalo`
                                 ];
+                            },
+                            afterBody: itens => {
+                                if (!itens || itens.length === 0) return [];
+                                const ponto = serie[itens[0].dataIndex];
+                                return notificacoesNoIntervalo(eventosValidos, ponto);
                             }
                         }
                     }
                 },
                 scales: {
                     x: {
-                        stacked: true,
+                        type: "linear",
+                        ...(inicio != null
+                            ? {
+                                min: mesmoInstante ? inicio - margemEixo : inicio,
+                                max: mesmoInstante ? fim + margemEixo : fim
+                            }
+                            : {}),
                         grid: { display: false },
                         border: { display: false },
                         ticks: {
-                            maxTicksLimit: 6,
                             maxRotation: 0,
-                            autoSkip: true,
+                            ...(passoTicksX == null
+                                ? { maxTicksLimit: 6, autoSkip: true }
+                                : {
+                                    stepSize: passoTicksX,
+                                    includeBounds: false,
+                                    autoSkip: false
+                                }),
                             callback: function (valor) {
-                                const bruto = typeof this.getLabelForValue === "function"
-                                    ? this.getLabelForValue(valor)
-                                    : valor;
-                                const instante = Number(bruto);
-                                if (!Number.isFinite(instante)) return "";
+                                const instante = Number(valor);
                                 return maisDeUmDia
                                     ? dataHoraGrafico(instante)
                                     : horarioGrafico(instante);
@@ -497,13 +937,13 @@
                         }
                     },
                     y: {
-                        stacked: true,
                         min: 0,
-                        max: 100,
+                        max: maximoY,
                         border: { display: false },
                         grid: { color: "#d6dbe3" },
                         ticks: {
                             stepSize: 25,
+                            maxTicksLimit: Math.floor(maximoY / 25) + 1,
                             callback: valor => `${numeroGrafico(valor)}%`,
                             color: COR_TEXTO_GRAFICO,
                             font: FONTE_GRAFICO
@@ -513,25 +953,28 @@
             }
         });
 
-        // Referência da distribuição exibida, útil para inspeção e testes.
-        graficoCpu.configuracaoDistribuicao = { distribuicao, rotulo, fator };
+        graficoCpu.configuracaoCpu = {
+            serie,
+            rotulo,
+            passoMinutos,
+            resumo,
+            eventos: eventosValidos
+        };
         return graficoCpu;
     }
 
     /**
-     * Área de evolução da RAM. Pontos sem leitura entram como null para quebrar
-     * a linha: ausência de dado nunca é desenhada como consumo zero.
+     * Plota a evolução da RAM, preservando lacunas e marcando picos e reinícios.
      */
-    function atualizarGraficoMemoria(pontos, eventos, rotulo, passoMinutos, fator = 1) {
+    function atualizarGraficoMemoria(
+        pontos, eventos, rotulo, passoMinutos, fator = 1, resumo = null
+    ) {
         if (typeof Chart === "undefined") return;
 
-        const canvas = document.getElementById(id);
+        const canvas = document.getElementById("grafico-memoria-area");
         if (!canvas) return;
 
-        if (id === "grafico-cpu-area" && graficoCpu) {
-            graficoCpu.destroy();
-            graficoCpu = null;
-        } else if (id === "grafico-memoria-area" && graficoMemoria) {
+        if (graficoMemoria) {
             graficoMemoria.destroy();
             graficoMemoria = null;
         }
@@ -565,119 +1008,62 @@
             .filter(ponto => Number.isFinite(ponto.x))
             .sort((a, b) => a.x - b.x);
 
-        const eventosValidos = (Array.isArray(eventos) ? eventos : [])
-            .map(evento => ({
-                tempo: typeof evento.tempo === "number" ? evento.tempo : Date.parse(evento.tempo),
-                rotulo: evento.rotulo
-            }))
-            .filter(evento => Number.isFinite(evento.tempo) && evento.rotulo)
-            .sort((a, b) => a.tempo - b.tempo);
+        const eventosValidos = normalizarEventosGrafico(eventos);
+        const mediaIntervalo = resumo && Number.isFinite(resumo.media)
+            ? resumo.media
+            : null;
+        const pluginAncorasMemoria = {
+            id: "processosMemoriaAncoras",
+            beforeDatasetsDraw(chart) {
+                if (mediaIntervalo == null) return;
+                const { chartArea, ctx, scales } = chart;
+                if (!chartArea || !ctx || !scales.x || !scales.y) return;
 
-        const pontosComDado = serie.filter(ponto => ponto.y != null);
+                ctx.save();
+                const y = scales.y.getPixelForValue(mediaIntervalo);
+                ctx.beginPath();
+                ctx.setLineDash([6, 4]);
+                ctx.strokeStyle = "#59636e";
+                ctx.lineWidth = 1.5;
+                ctx.moveTo(chartArea.left, y);
+                ctx.lineTo(chartArea.right, y);
+                ctx.stroke();
+                ctx.restore();
+            },
+            afterDatasetsDraw(chart) {
+                desenharMarcadoresEventos(chart, eventosValidos);
+            }
+        };
+
         // Em blocos agrupados, o eixo cobre o bloco inteiro; sem agrupamento,
-        // mantém os instantes das leituras como antes.
-        const inicio = fator > 1 && pontosComDado.length > 0
-            ? Math.min(...pontosComDado.map(ponto => ponto.inicio != null ? ponto.inicio : ponto.x))
-            : (pontosComDado.length > 0 ? pontosComDado[0].x : null);
-        const fim = fator > 1 && pontosComDado.length > 0
-            ? Math.max(...pontosComDado.map(ponto => ponto.fim != null ? ponto.fim : ponto.x))
-            : (pontosComDado.length > 0 ? pontosComDado[pontosComDado.length - 1].x : null);
+        // usa os timestamps das leituras.
+        const inicio = serie.length > 0
+            ? Math.min(...serie.map(ponto => ponto.inicio != null ? ponto.inicio : ponto.x))
+            : null;
+        const fim = serie.length > 0
+            ? Math.max(...serie.map(ponto => ponto.fim != null ? ponto.fim : ponto.x))
+            : null;
         const mesmoInstante = inicio != null && inicio === fim;
         const maisDeUmDia = inicio != null && fim != null && (fim - inicio) >= 86400000;
         const margemEixo = 1800000;
+        const passoTicksX = passoEixoX(inicio, fim, passoMinutos);
 
-        // Área sombreada acima do crítico: preenche entre o valor e o crítico apenas quando acima.
-        if (critico != null) {
-            const pontosSombra = serie.map(p => ({
-                x: p.x,
-                y: p.y > critico ? p.y : critico
-            }));
-            datasets.push({
-                label: "Área acima do crítico",
-                data: pontosSombra,
-                borderColor: "transparent",
-                backgroundColor: "rgba(204, 3, 1, 0.08)",
-                borderWidth: 0,
-                pointRadius: 0,
-                fill: "-1",
-                tension: 0,
-                spanGaps: false,
-                order: 0
-            });
-        }
-
-        // Linha horizontal do crítico
-        if (critico != null) {
-            datasets.push({
-                label: "Uso Severo (Critico)",
-                data: [{ x: primeiroX, y: critico }, { x: ultimoX, y: critico }],
-                borderColor: "#cc0301",
-                backgroundColor: "#cc0301",
-                borderWidth: 2,
-                borderDash: [6, 4],
-                pointRadius: 0,
-                pointHoverRadius: 0,
-                fill: false,
-                tension: 0,
-                spanGaps: true,
-                order: 1
-            });
-        }
-
-        // Linha horizontal de atenção
-        if (atencao != null) {
-            datasets.push({
-                label: "Uso medio-alto (Atencao)",
-                data: [{ x: primeiroX, y: atencao }, { x: ultimoX, y: atencao }],
-                borderColor: "#a96808",
-                backgroundColor: "#a96808",
-                borderWidth: 2,
-                borderDash: [6, 4],
-                pointRadius: 0,
-                pointHoverRadius: 0,
-                fill: false,
-                tension: 0,
-                spanGaps: true,
-                order: 2
-            });
-        }
-
-        // Série principal do processo
-        datasets.push({
-            label: rotuloY,
+        const dataset = {
+            label: rotulo,
             data: serie,
-            borderColor: cor,
-            backgroundColor: cor,
+            borderColor: COR_GRAFICO.memoria,
+            backgroundColor: COR_GRAFICO.memoria,
             borderWidth: 3,
             pointRadius: 0,
             pointHoverRadius: 4,
             tension: 0,
-            spanGaps: false,
-            order: 3
-        });
+            spanGaps: false
+        };
 
-        // Ponto destacado da Gold: só entra se o instante existir na série aberta.
-        const instantePico = pico ? Date.parse(pico.timestamp) : NaN;
-        const valorPico = pico ? Number(pico.valor) : NaN;
-        if (Number.isFinite(instantePico) && Number.isFinite(valorPico) &&
-            serie.some(p => p.x === instantePico)) {
-            datasets.push({
-                label: `Pico ${rotuloY} · ${identidadeProcesso(pico)}`,
-                data: [{ x: instantePico, y: valorPico }],
-                borderColor: cor,
-                backgroundColor: cor,
-                pointRadius: 6,
-                pointHoverRadius: 7,
-                pointBorderColor: "#ffffff",
-                pointBorderWidth: 2,
-                showLine: false,
-                order: -1
-            });
-        }
-
-        const grafico = new Chart(canvas, {
+        graficoMemoria = new Chart(canvas, {
             type: "line",
             data: { datasets: [dataset] },
+            plugins: [pluginAncorasMemoria],
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
@@ -687,6 +1073,8 @@
                 plugins: {
                     legend: { display: false },
                     tooltip: {
+                        enabled: false,
+                        external: atualizarTooltipGrafico,
                         titleFont: { size: 13, family: "Poppins" },
                         bodyFont: { size: 12, family: "Poppins" },
                         padding: 10,
@@ -708,16 +1096,8 @@
                             },
                             afterBody: itens => {
                                 if (!itens || itens.length === 0 || eventosValidos.length === 0) return [];
-                                const instante = Number(itens[0].parsed.x);
                                 const ponto = serie[itens[0].dataIndex];
-                                const tolerancia = Math.max(1, Number(passoMinutos) || 1) * 60000;
-                                const evento = eventosValidos.find(item => {
-                                    if (ponto && ponto.inicio != null && ponto.fim != null) {
-                                        return item.tempo >= ponto.inicio && item.tempo < ponto.fim;
-                                    }
-                                    return Math.abs(item.tempo - instante) <= tolerancia;
-                                });
-                                return evento ? ["", `Evento: ${evento.rotulo}`] : [];
+                                return notificacoesNoIntervalo(eventosValidos, ponto);
                             }
                         }
                     }
@@ -734,8 +1114,14 @@
                         grid: { display: false },
                         border: { display: false },
                         ticks: {
-                            maxTicksLimit: 6,
                             maxRotation: 0,
+                            ...(passoTicksX == null
+                                ? { maxTicksLimit: 6, autoSkip: true }
+                                : {
+                                    stepSize: passoTicksX,
+                                    includeBounds: false,
+                                    autoSkip: false
+                                }),
                             callback: valor => maisDeUmDia ? dataHoraGrafico(valor) : horarioGrafico(valor),
                             color: COR_TEXTO_GRAFICO,
                             font: FONTE_GRAFICO
@@ -743,10 +1129,11 @@
                     },
                     y: {
                         min: 0,
-                        suggestedMax: 100,
+                        max: 100,
                         border: { display: false },
                         grid: { color: "#d6dbe3" },
                         ticks: {
+                            stepSize: 25,
                             maxTicksLimit: 5,
                             callback: valor => `${numeroGrafico(valor)}%`,
                             color: COR_TEXTO_GRAFICO,
@@ -754,13 +1141,17 @@
                         }
                     }
                 }
-            },
-            plugins: [pluginMarcadores]
-        };
+            }
+        });
 
-        graficoMemoria = new Chart(canvas, configuracao);
-        // Série e eventos usados pelos callbacks, disponíveis para inspeção.
-        graficoMemoria.configuracaoMemoria = { serie, eventos: eventosValidos, rotulo, passoMinutos, fator };
+        graficoMemoria.configuracaoMemoria = {
+            serie,
+            eventos: eventosValidos,
+            resumo,
+            rotulo,
+            passoMinutos,
+            fator
+        };
         return graficoMemoria;
     }
 
@@ -770,14 +1161,48 @@
             return;
         }
         destruirGraficos();
-        atualizarGrafico("grafico-cpu-area", [], "CPU", COR_GRAFICO.cpu);
-        atualizarGrafico("grafico-memoria-area", [], "RAM", COR_GRAFICO.memoria);
+        atualizarGraficoCpu([], "CPU", 1);
+        atualizarGraficoMemoria([], [], "RAM", 1);
     }
 
     // ------------------------------------------------------------------
     // KPIs (calculados no service, a partir das capturas reais)
     // ------------------------------------------------------------------
-    function renderizarKpis(kpis, semCapturas) {
+    function obterPicoDoProcesso(amostras, metrica, campoValido, comRss = false) {
+        let pico = null;
+        for (const amostra of amostras) {
+            const valor = Number(amostra[metrica]);
+            if (amostra[campoValido] === false ||
+                amostra[metrica] == null ||
+                !Number.isFinite(valor) ||
+                (pico && valor < pico.valor)) {
+                continue;
+            }
+
+            pico = {
+                valor,
+                unidade: "%",
+                nome: amostra.nome || "desconhecido",
+                pid: amostra.pid || "--",
+                usuario: amostra.usuario || null,
+                timestamp: amostra.timestamp
+            };
+            if (comRss && amostra.rssBytes != null) pico.rssBytes = amostra.rssBytes;
+        }
+        return pico;
+    }
+
+    function renderizarKpis(kpis, semCapturas, processoSelecionado = null) {
+        definirTexto(kpiLoopRotulo, processoSelecionado
+            ? "Reinícios em loop"
+            : "Processos reiniciando em loop");
+        definirTexto(kpiMemoriaRotulo, processoSelecionado
+            ? "Pico de memória do processo"
+            : "Pico de memória");
+        definirTexto(kpiCpuRotulo, processoSelecionado
+            ? "Pico de CPU do processo"
+            : "Pico de CPU");
+
         if (!kpis) {
             definirEstadoKpis("sem-dado");
             definirTexto(kpiLoop, "--");
@@ -819,6 +1244,183 @@
         definirEstadoCard(cardsKpi.cpu, !picoCpu || semCapturas ? "sem-dado" : null);
     }
 
+    // Resume as capturas válidas do intervalo e compara as duas últimas disponíveis.
+    function calcularResumoIntervalo(amostras, metrica, campoValido, limite, origem) {
+        const leituras = (Array.isArray(amostras) ? amostras : [])
+            .filter(amostra =>
+                amostra &&
+                amostra[metrica] != null &&
+                amostra[campoValido] !== false
+            )
+            .map(amostra => ({
+                tempo: Date.parse(amostra.timestamp),
+                valor: Number(amostra[metrica])
+            }))
+            .filter(leitura =>
+                Number.isFinite(leitura.tempo) &&
+                (limite == null || leitura.tempo >= limite) &&
+                Number.isFinite(leitura.valor)
+            )
+            .sort((a, b) => a.tempo - b.tempo);
+
+        if (leituras.length === 0) {
+            return { media: null, pico: null, variacao: null, eventos: [] };
+        }
+
+        const soma = leituras.reduce((total, leitura) => total + leitura.valor, 0);
+        const pico = leituras.reduce(
+            (maior, leitura) => leitura.valor > maior.valor ? leitura : maior
+        );
+        const anterior = leituras.length > 1 ? leituras[leituras.length - 2] : null;
+        const atual = leituras[leituras.length - 1];
+        const variacao = anterior ? {
+            anterior: anterior.valor,
+            atual: atual.valor,
+            tempoAnterior: anterior.tempo,
+            tempo: atual.tempo
+        } : null;
+        const nomeMetrica = origem === "cpu" ? "CPU" : "RAM";
+        const formatarTempo = periodoAtual >= 1440 ? dataHoraGrafico : horarioGrafico;
+        const eventos = [{
+            tempo: pico.tempo,
+            valor: pico.valor,
+            origem,
+            tipo: "pico",
+            rotulo: `Pico de ${nomeMetrica}: ${formatarPercentual(pico.valor)} às ${formatarTempo(pico.tempo)}`
+        }];
+
+        if (variacao) {
+            eventos.push({
+                tempo: variacao.tempo,
+                origem,
+                tipo: "variacao",
+                rotulo: `${nomeMetrica} ${formatarRotuloVariacao(variacao)}`
+            });
+        }
+
+        return {
+            media: soma / leituras.length,
+            pico,
+            variacao,
+            eventos
+        };
+    }
+
+    function formatarDuracaoCapturas(tempoInicial, tempoFinal) {
+        const duracaoMs = Math.max(0, tempoFinal - tempoInicial);
+        const totalMinutos = Math.round(duracaoMs / 60000);
+        if (totalMinutos === 0) {
+            const segundos = Math.round(duracaoMs / 1000);
+            return segundos > 0 ? `${segundos} s` : "no mesmo instante";
+        }
+
+        const horas = Math.floor(totalMinutos / 60);
+        const minutos = totalMinutos % 60;
+        if (horas > 0 && minutos > 0) return `${horas} h ${minutos} min`;
+        if (horas > 0) return `${horas} h`;
+        return `${minutos} min`;
+    }
+
+    function formatarPontosPercentuais(valor) {
+        const sinal = valor > 0 ? "+" : valor < 0 ? "-" : "";
+        const numero = Math.abs(valor).toFixed(1).replace(".", ",");
+        return `${sinal}${numero} p.p.`;
+    }
+
+    function formatarRotuloVariacao(variacao, incluirTempo = false) {
+        if (!variacao) return "Sem captura válida anterior para comparar";
+
+        const diferenca = variacao.anterior === 0
+            ? null
+            : ((variacao.atual - variacao.anterior) / Math.abs(variacao.anterior)) * 100;
+        const comparacao =
+            `${formatarPercentual(variacao.anterior)} → ${formatarPercentual(variacao.atual)}`;
+        const pontosPercentuais = formatarPontosPercentuais(
+            variacao.atual - variacao.anterior
+        );
+        let rotulo;
+
+        if (variacao.anterior === variacao.atual) {
+            rotulo = `Sem variação (${comparacao}; ${pontosPercentuais})`;
+        } else if (variacao.anterior === 0) {
+            rotulo = `Aumentou de ${formatarPercentual(variacao.anterior)} para ${formatarPercentual(variacao.atual)} (${pontosPercentuais}; aumento relativo não calculável)`;
+        } else {
+            const direcao = diferenca > 0 ? "Aumentou" : "Diminuiu";
+            const percentual = Math.abs(diferenca).toLocaleString("pt-BR", {
+                minimumFractionDigits: 1,
+                maximumFractionDigits: 1
+            });
+            rotulo = `${direcao} ${percentual}% (${comparacao}; ${pontosPercentuais})`;
+        }
+
+        if (!incluirTempo) return `${rotulo} desde a captura válida anterior`;
+
+        const duracao = formatarDuracaoCapturas(
+            variacao.tempoAnterior,
+            variacao.tempo
+        );
+        const formatarTempo = periodoAtual >= 1440 ? dataHoraGrafico : horarioGrafico;
+        return `${rotulo} em ${duracao} (${formatarTempo(variacao.tempoAnterior)} → ${formatarTempo(variacao.tempo)})`;
+    }
+
+    function renderizarResumoCpu(resumo, possuiDadosPeriodo) {
+        ancoraSerieCpu.hidden = !possuiDadosPeriodo;
+        ancoraMediaCpu.hidden = !possuiDadosPeriodo;
+        ancoraPicoCpu.hidden = !resumo || !resumo.pico;
+        referenciasCpu.hidden = !possuiDadosPeriodo;
+
+        definirTexto(valorMediaCpu, resumo && resumo.media != null
+            ? formatarPercentual(resumo.media)
+            : "--");
+        definirTexto(valorPicoCpu, resumo && resumo.pico
+            ? `${formatarPercentual(resumo.pico.valor)} às ${
+                periodoAtual >= 1440
+                    ? dataHoraGrafico(resumo.pico.tempo)
+                    : horarioGrafico(resumo.pico.tempo)
+            }`
+            : "--");
+    }
+
+    function limparReferenciasCpu() {
+        referenciasCpu.hidden = true;
+        ancoraSerieCpu.hidden = true;
+        ancoraMediaCpu.hidden = true;
+        ancoraPicoCpu.hidden = true;
+        definirTexto(valorMediaCpu, "--");
+        definirTexto(valorPicoCpu, "--");
+    }
+
+    function renderizarResumoMemoria(resumo, eventos) {
+        const possuiDados = Boolean(resumo && resumo.pico);
+        const possuiReinicio = eventos.some(evento => evento.tipo === "reinicio");
+        ancoraSerieMemoria.hidden = !possuiDados;
+        ancoraMediaMemoria.hidden = !possuiDados;
+        ancoraPicoMemoria.hidden = !possuiDados;
+        ancoraReinicioMemoria.hidden = !possuiReinicio;
+        referenciasMemoria.hidden = !possuiDados && !possuiReinicio;
+
+        definirTexto(valorMediaMemoria, resumo && resumo.media != null
+            ? formatarPercentual(resumo.media)
+            : "--");
+        definirTexto(valorPicoMemoria, resumo && resumo.pico
+            ? `${formatarPercentual(resumo.pico.valor)} às ${
+                periodoAtual >= 1440
+                    ? dataHoraGrafico(resumo.pico.tempo)
+                    : horarioGrafico(resumo.pico.tempo)
+            }`
+            : "--");
+    }
+
+    function limparReferenciasMemoria() {
+        referenciasMemoria.hidden = true;
+        ancoraSerieMemoria.hidden = true;
+        ancoraMediaMemoria.hidden = true;
+        ancoraPicoMemoria.hidden = true;
+        ancoraReinicioMemoria.hidden = true;
+        definirTexto(valorMediaMemoria, "--");
+        definirTexto(valorPicoMemoria, "--");
+    }
+
     // ------------------------------------------------------------------
     // Recorrência (linhas do service)
     // ------------------------------------------------------------------
@@ -826,6 +1428,10 @@
         const td = document.createElement("td");
         td.textContent = texto != null ? texto : "--";
         return td;
+    }
+
+    function chaveProcesso(processo) {
+        return `${processo.nome || "desconhecido"}|${processo.pid || "--"}`;
     }
 
     function renderizarTabelaTop5Recursos(lista) {
@@ -843,7 +1449,10 @@
 
         for (const item of lista) {
             const tr = document.createElement("tr");
-            tr.appendChild(novaCelula(`${item.nome || "desconhecido"} (PID ${item.pid != null ? item.pid : "--"})`));
+            tr.dataset.chave = chaveProcesso(item);
+            tr.dataset.nomeProcesso = item.nome || "desconhecido";
+            tr.dataset.pid = item.pid || "--";
+            tr.appendChild(novaCelula(`${item.nome || "desconhecido"} (PID ${item.pid || "--"})`));
             tr.appendChild(novaCelula(item.cpuMax != null ? item.cpuMax.toFixed(1) : "--"));
             tr.appendChild(novaCelula(item.memoriaMax != null ? item.memoriaMax.toFixed(1) : "--"));
             tr.appendChild(novaCelula(formatoBrasileiro(item.ultimoPico)));
@@ -858,6 +1467,7 @@
         esconderErro();
 
         processosDoDia = Array.isArray(dados.processos) ? dados.processos : [];
+        dataReferenciaDashboard = dados.data || dataSelecionada;
         const kpis = dados.kpis;
         kpisDoDia = kpis || null;
         if (dados.limiares && kpisDoDia) kpisDoDia.limiares = dados.limiares;
@@ -868,6 +1478,9 @@
             : [];
         renderizarTabelaTop5Recursos(top5Recursos);
 
+        const picoMemoria = kpis && kpis.picoMemoria;
+        definirTexto(metaProcesso, picoMemoria ? identidadeProcesso(picoMemoria) : "--");
+
         // Plota automaticamente o processo com maior CPU máxima.
         if (top5Recursos.length > 0) {
             carregarHistoricoProcesso(top5Recursos[0].nome, top5Recursos[0].pid);
@@ -875,26 +1488,6 @@
             limparGraficos();
         }
 
-        // Meta chips do histórico usam o mesmo pico de memória do KPI.
-        const picoMemoria = kpis && kpis.picoMemoria;
-        definirTexto(metaProcesso, picoMemoria ? identidadeProcesso(picoMemoria) : "--");
-        definirTexto(metaUsuario, picoMemoria && picoMemoria.usuario ? picoMemoria.usuario : "--");
-        definirTexto(metaStatus, picoMemoria
-            ? (picoMemoria.valor >= 90 ? "crítico" : "estável")
-            : "--");
-
-        // Comparativo de momentos: usa o cálculo do service, com fallback local.
-        const comparacao = dados.comparacao;
-        if (comparacao && comparacao.momentoA && comparacao.momentoB) {
-            momentoASelecionado = comparacao.momentoA;
-            momentoBSelecionado = comparacao.momentoB;
-        } else {
-            const temposUnicos = [...new Set(processosDoDia.map(p => p.timestamp))].sort();
-            momentoASelecionado = temposUnicos.length >= 2 ? temposUnicos[temposUnicos.length - 2] : null;
-            momentoBSelecionado = temposUnicos.length >= 2 ? temposUnicos[temposUnicos.length - 1] : null;
-        }
-        definirTexto(momentoA, momentoASelecionado ? formatoBrasileiro(momentoASelecionado) : "--");
-        definirTexto(momentoB, momentoBSelecionado ? formatoBrasileiro(momentoBSelecionado) : "--");
     }
 
     // ------------------------------------------------------------------
@@ -945,16 +1538,26 @@
     }
 
     /**
-     * Uma única requisição para o período inteiro. O backend monta as datas e
-     * devolve as amostras já reunidas, com KPIs do dia mais recente com dados.
+     * Uma requisição reúne o período; a API consolida KPIs/ranking no intervalo
+     * personalizado e preserva o dia de referência nos filtros predefinidos.
      */
-    async function buscarDashboardDoPeriodo(sinal) {
+    async function buscarDashboardDoPeriodo(sinal, dias) {
         const opcoes = sinal ? { signal: sinal } : undefined;
-        const resposta = await fetch(urlComAcesso("/processos/dashboard", {
+        const filtros = {
             mac: servidorSelecionado,
             data: dataSelecionada,
-            dias: DIAS_HISTORICO
-        }), opcoes);
+            dias: dias == null
+                ? (intervaloPersonalizado ? intervaloPersonalizado.dias : DIAS_HISTORICO)
+                : dias
+        };
+        if (intervaloPersonalizado) {
+            filtros.inicio = intervaloPersonalizado.inicio;
+            filtros.fim = intervaloPersonalizado.fim;
+        }
+        const resposta = await fetch(
+            urlComAcesso("/processos/dashboard", filtros),
+            opcoes
+        );
 
         if (!resposta.ok) {
             const corpo = await resposta.json().catch(() => ({}));
@@ -967,6 +1570,8 @@
     async function carregarDados() {
         if (!servidorSelecionado || !dataSelecionada) return;
 
+        variacaoNoBannerAtiva = false;
+        variacoesDoProcessoAtual = { cpu: null, memoria: null };
         // Troca de servidor: cancela a consulta anterior para que uma resposta
         // atrasada não sobrescreva a seleção atual.
         const geracao = ++geracaoCarregamento;
@@ -980,7 +1585,21 @@
         }, TEMPO_LIMITE_DASHBOARD_MS);
 
         definirEstadoKpis("carregando");
+        let dadosRecentesRenderizados = false;
         try {
+            if (DIAS_HISTORICO > 1 && !intervaloPersonalizado) {
+                const dadosRecentes = await buscarDashboardDoPeriodo(controle.signal, 1);
+                if (geracao !== geracaoCarregamento) return;
+
+                if (dadosRecentes && Number(dadosRecentes.total || 0) > 0) {
+                    renderizar(dadosRecentes);
+                    dadosRecentesRenderizados = true;
+                    mostrarStatusHistorico(
+                        `Exibindo capturas recentes enquanto carregamos o histórico de ${DIAS_HISTORICO} dias.`
+                    );
+                }
+            }
+
             const dados = await buscarDashboardDoPeriodo(controle.signal);
             if (geracao !== geracaoCarregamento) return;
 
@@ -990,39 +1609,47 @@
                     mostrarErro(
                         "Tempo limite ao carregar os dados de processos. Tente novamente."
                     );
-                } else {
-                    const dias = dados && Number(dados.dias) > 0 ? Number(dados.dias) : DIAS_HISTORICO;
+                } else if (dados && (Number(dados.diasComErro || 0) > 0 ||
+                    Number(dados.lotesComErro || 0) > 0)) {
                     mostrarErro(
-                        `Nenhuma captura encontrada para este servidor nos últimos ${dias} dias.`
+                        "Não foi possível consultar as capturas deste servidor no S3. Verifique a conexão e as permissões."
                     );
+                } else {
+                    if (intervaloPersonalizado) {
+                        mostrarErro("Nenhuma captura encontrada no intervalo personalizado selecionado.");
+                    } else {
+                        const dias = dados && Number(dados.dias) > 0
+                            ? Number(dados.dias)
+                            : DIAS_HISTORICO;
+                        mostrarErro(
+                            `Nenhuma captura encontrada para este servidor nos últimos ${dias} dias.`
+                        );
+                    }
                 }
                 return;
             }
 
             renderizar(dados);
 
-            // O service sinaliza leitura parcial em vez de descartar o problema
-            // no console: o usuário precisa saber que faltou lote/dia.
+            // Em respostas parciais, a faixa superior destaca a variação do processo.
             const consultaInterrompida = Boolean(dados.consultaInterrompida);
+            const diasComErro = Number(dados.diasComErro || 0);
             const lotesComErro = Number(dados.lotesComErro || 0);
             const diasSemDados = Number(dados.diasSemDados || 0);
-            if (consultaInterrompida || lotesComErro > 0 || diasSemDados > 0) {
-                const avisos = [];
-                if (consultaInterrompida) {
-                    avisos.push("consulta interrompida pelo tempo limite");
-                }
-                if (lotesComErro > 0) {
-                    avisos.push(`${lotesComErro} lote(s) não puderam ser lidos`);
-                }
-                if (diasSemDados > 0) {
-                    avisos.push(`${diasSemDados} dia(s) sem captura`);
-                }
-                mostrarErro(`Dados parciais: ${avisos.join(" · ")}.`);
+            if (consultaInterrompida || diasComErro > 0 || lotesComErro > 0 || diasSemDados > 0) {
+                variacaoNoBannerAtiva = true;
+                atualizarBannerVariacao();
             }
         } catch (erro) {
             if (geracao !== geracaoCarregamento) return;
             const abortado = tempoEsgotado || (erro && erro.name === "AbortError");
             console.error(erro);
+            if (dadosRecentesRenderizados) {
+                mostrarErro(abortado
+                    ? "O histórico completo excedeu o tempo limite. As capturas recentes continuam exibidas."
+                    : `Não foi possível carregar o histórico completo. As capturas recentes continuam exibidas. ${erro.message || ""}`.trim());
+                return;
+            }
             marcarErroKpis();
             renderizarTabelaTop5Recursos([]);
             limparGraficos();
@@ -1038,8 +1665,9 @@
     }
 
     function carregarHistoricoProcesso(nomeProcesso, pid) {
+        const chaveSelecionada = chaveProcesso({ nome: nomeProcesso, pid });
         const filtrados = processosDoDia.filter(
-            p => (p.nome || "") === nomeProcesso && String(p.pid) === String(pid)
+            p => chaveProcesso(p) === chaveSelecionada
         );
 
         if (filtrados.length === 0) {
@@ -1047,89 +1675,143 @@
             return;
         }
 
-        processoEmFoco = { nome: nomeProcesso, pid, createTime };
-        const chaveSelecionada = chaveProcesso(processoEmFoco);
+        processoEmFoco = { nome: nomeProcesso, pid };
         tbodyTop5Recursos.querySelectorAll("tr").forEach(linha => {
             linha.classList.toggle("linha-ativa", linha.dataset.chave === chaveSelecionada);
         });
 
-        // Indicadores do mesmo processo das séries: usuario e pico de memoria
-        // das proprias amostras, nao do pico global do KPI.
-        const usuario = filtrados
-            .map(p => p.usuario)
-            .find(u => u != null && String(u).trim() !== "") || "--";
-        const picoMemoria = filtrados.reduce((maior, p) => {
-            if (p.memoriaValida === false || p.memoria == null) return maior;
-            return maior == null || p.memoria > maior ? p.memoria : maior;
-        }, null);
-        definirTexto(metaProcesso, identidadeProcesso({ nome: nomeProcesso, pid }));
-        definirTexto(metaUsuario, usuario);
-        definirTexto(metaStatus, picoMemoria != null && picoMemoria >= 90 ? "crítico" : "estável");
+        const amostrasDoProcessoNoDia = intervaloPersonalizado
+            ? filtrados
+            : filtrados.filter(amostra => {
+                const instante = Date.parse(amostra.timestamp);
+                return Number.isFinite(instante) &&
+                    (!dataReferenciaDashboard || dataSaoPaulo(instante) === dataReferenciaDashboard);
+            });
+        const processosEmLoop =
+            (kpisDoDia && kpisDoDia.reiniciandoLoop && kpisDoDia.reiniciandoLoop.processos) || [];
+        const reinicioDoProcesso = processosEmLoop.find(
+            evento => chaveProcesso(evento) === chaveSelecionada
+        );
+        const kpisDoProcesso = {
+            reiniciandoLoop: reinicioDoProcesso
+                ? { total: reinicioDoProcesso.reinicios, processos: [reinicioDoProcesso] }
+                : { total: 0, processos: [] },
+            picoCpu: obterPicoDoProcesso(amostrasDoProcessoNoDia, "cpu", "valido"),
+            picoMemoria: obterPicoDoProcesso(
+                amostrasDoProcessoNoDia, "memoria", "memoriaValida", true
+            )
+        };
+        renderizarKpis(kpisDoProcesso, amostrasDoProcessoNoDia.length === 0, processoEmFoco);
 
-        // Uma única passagem prepara a distribuição de CPU e a série de RAM.
+        definirTexto(metaProcesso, identidadeProcesso({ nome: nomeProcesso, pid }));
+
+        // Uma única passagem prepara as séries temporais de CPU e memória.
         const historico = ProcessosAgregacao.prepararHistorico(filtrados, periodoAtual);
 
         // Agrega antes de recortar para não perder o intervalo de referência.
         const limite = limiteDoPeriodo();
+        const instantesDisponiveis = processosDoDia
+            .map(amostra => Date.parse(amostra.timestamp))
+            .filter(Number.isFinite);
+        const inicioPeriodo = intervaloPersonalizado
+            ? Date.parse(intervaloPersonalizado.inicio)
+            : limite;
+        const fimPeriodo = intervaloPersonalizado
+            ? Date.parse(intervaloPersonalizado.fim)
+            : instantesDisponiveis.length > 0
+                ? Math.max(...instantesDisponiveis)
+                : NaN;
+        renderizarComparativoPeriodo(inicioPeriodo, fimPeriodo);
 
-        const distribuicaoCpu = (historico.cpu.distribuicao || []).filter(
-            bucket => limite == null || bucket.inicio >= limite
+        const pontosCpu = (historico.cpu.pontos || []).filter(
+            ponto => limite == null || (ponto.inicio != null && ponto.inicio >= limite)
         );
         const pontosMemoria = (historico.memoria.pontos || []).filter(
             ponto => limite == null || (ponto.inicio != null && ponto.inicio >= limite)
         );
+        // As estatísticas devem usar os mesmos buckets que permanecem visíveis no gráfico.
+        const limiteResumo = limite != null && pontosCpu.length > 0
+            ? pontosCpu[0].inicio
+            : limite;
 
         // Reduz a densidade visual sem alterar a janela, a unidade ou os valores.
         const visual = ProcessosAgregacao.agruparParaExibicao(
-            distribuicaoCpu, pontosMemoria, historico.passoMinutos
+            pontosCpu, pontosMemoria, historico.passoMinutos
         );
         const rotulo = rotuloDoPasso(visual.passoMinutos);
         const agrupado = visual.fator > 1;
-        const bucketsComDados = visual.distribuicao.filter(bucket => bucket.observadoMs > 0);
-        const tempoObservado = bucketsComDados.reduce((soma, bucket) => soma + bucket.observadoMs, 0);
-        const tempoElevado = bucketsComDados.reduce(
-            (soma, bucket) => soma + Number(bucket.temposMs.acima75 || 0), 0
-        );
-        const ultimaMemoria = [...visual.pontos].reverse().find(ponto => ponto.v != null);
+        const pontosCpuComDados = visual.pontosCpu.filter(ponto => ponto.v != null);
+        const ultimaCpu = [...visual.pontosCpu].reverse().find(ponto => ponto.v != null);
+        const ultimaMemoria = [...visual.pontosMemoria].reverse().find(ponto => ponto.v != null);
 
-        // Eventos reais do serviço: reinícios detectados para o processo em foco.
-        const processosEmLoop =
-            (kpisDoDia && kpisDoDia.reiniciandoLoop && kpisDoDia.reiniciandoLoop.processos) || [];
-        const eventosMemoria = processosEmLoop
+        // Resume as capturas reais dentro do intervalo selecionado.
+        const resumoCpu = calcularResumoIntervalo(
+            filtrados, "cpu", "valido", limiteResumo, "cpu"
+        );
+        const resumoMemoria = calcularResumoIntervalo(
+            filtrados, "memoria", "memoriaValida", limiteResumo, "memoria"
+        );
+        variacoesDoProcessoAtual = {
+            cpu: resumoCpu.variacao,
+            memoria: resumoMemoria.variacao
+        };
+
+        // Eventos usam o timestamp original, sem perder precisão na agregação visual.
+        const eventosReinicio = processosEmLoop
             .filter(evento =>
-                (evento.nome || "") === nomeProcesso && String(evento.pid) === String(pid))
+                chaveProcesso(evento) === chaveSelecionada)
             .map(evento => ({
-                // O serviço devolve ISO; aceitar número mantém compatibilidade
-                // com chamadas internas que já passam epoch.
                 tempo: typeof evento.ultimoReinicio === "number"
                     ? evento.ultimoReinicio
                     : Date.parse(evento.ultimoReinicio),
                 rotulo: evento.metodo === "create_time"
                     ? "Reinício do processo (CREATE_TIME)"
-                    : "Reinício do processo (troca de PID)"
+                    : "Reinício do processo (troca de PID)",
+                origem: "reinicio",
+                tipo: "reinicio"
             }))
             .filter(evento =>
                 Number.isFinite(evento.tempo) &&
-                (limite == null || evento.tempo >= limite));
+                (limiteResumo == null || evento.tempo >= limiteResumo));
+        const eventosCpu = resumoCpu.eventos;
+        const eventosMemoria = [
+            ...resumoMemoria.eventos,
+            ...eventosReinicio
+        ].sort((a, b) => a.tempo - b.tempo);
 
-        definirTexto(cpuValor, bucketsComDados.length
-            ? `Tempo observado: ${formatarDuracao(tempoObservado)}`
+        // Exibe os resumos e encaminha os eventos ao gráfico e ao tooltip.
+        renderizarResumoCpu(resumoCpu, pontosCpuComDados.length > 0);
+        renderizarResumoMemoria(resumoMemoria, eventosMemoria);
+        atualizarBannerVariacao();
+
+        definirTexto(cpuValor, ultimaCpu
+            ? `Média: ${formatarPercentual(ultimaCpu.v)}`
             : "sem dados no período");
-        definirTexto(cpuCaption, bucketsComDados.length
-            ? `Intervalos de ${rotulo} · ${bucketsComDados.length} com dados${agrupado ? " · agrupado para leitura" : ""}`
-            : "--");
-        definirTexto(cpuTempoElevado, bucketsComDados.length
-            ? `Acima de 75%: ${formatarDuracao(tempoElevado)}`
+        definirTexto(cpuCaption, ultimaCpu
+            ? `Última leitura (${agrupado ? `bloco de ${rotulo}` : rotulo}): ${formatoBrasileiro(ultimaCpu.t)}`
             : "--");
 
-        definirTexto(memoriaValor, ultimaMemoria ? formatarPercentual(ultimaMemoria.v) : "--");
+        definirTexto(memoriaValor, ultimaMemoria
+            ? `Média: ${formatarPercentual(ultimaMemoria.v)}`
+            : "--");
         definirTexto(memoriaCaption, ultimaMemoria
             ? `Última leitura (${agrupado ? `bloco de ${rotulo}` : rotulo}): ${formatoBrasileiro(ultimaMemoria.t)}`
             : "sem dados no período");
 
-        atualizarGraficoCpu(visual.distribuicao, rotulo, visual.fator);
+        atualizarGraficoCpu(
+            visual.pontosCpu,
+            rotulo,
+            visual.passoMinutos,
+            resumoCpu,
+            eventosCpu
+        );
         atualizarGraficoMemoria(
-            visual.pontos, eventosMemoria, rotulo, visual.passoMinutos, visual.fator
+            visual.pontosMemoria,
+            eventosMemoria,
+            rotulo,
+            visual.passoMinutos,
+            visual.fator,
+            resumoMemoria
         );
     }
 
@@ -1139,12 +1821,34 @@
     filtroServidor.addEventListener("change", async function () {
         servidorSelecionado = this.value;
         if (!servidorSelecionado) return;
-        dataSelecionada = dataHojeSaoPaulo();
+        dataSelecionada = intervaloPersonalizado
+            ? intervaloPersonalizado.dataFim
+            : dataHojeSaoPaulo();
         await carregarDados();
     });
 
-    filtroPeriodo.addEventListener("change", function () {
+    filtroPeriodo.addEventListener("change", async function () {
+        if (this.value === "personalizado") {
+            if (!intervaloPersonalizado) {
+                periodoAnteriorPersonalizado = periodoAtual;
+            }
+            abrirPainelPeriodoPersonalizado();
+            return;
+        }
+
+        const estavaPersonalizado = Boolean(intervaloPersonalizado);
+        intervaloPersonalizado = null;
+        painelPeriodoPersonalizado.hidden = true;
+        definirErroPeriodoPersonalizado("");
         periodoAtual = Number(this.value);
+        periodoAnteriorPersonalizado = periodoAtual;
+
+        if (estavaPersonalizado) {
+            dataSelecionada = dataHojeSaoPaulo();
+            await carregarDados();
+            return;
+        }
+
         if (!processoEmFoco) {
             limparGraficos();
             return;
@@ -1152,19 +1856,69 @@
         carregarHistoricoProcesso(processoEmFoco.nome, processoEmFoco.pid);
     });
 
+    aplicarPeriodoPersonalizado.addEventListener("click", async function () {
+        const inicioMs = instanteSaoPaulo(
+            dataInicioPersonalizado.value,
+            horaInicioPersonalizado.value
+        );
+        const fimSelecionadoMs = instanteSaoPaulo(
+            dataFimPersonalizado.value,
+            horaFimPersonalizado.value
+        );
+        const fimMs = Number.isFinite(fimSelecionadoMs)
+            ? fimSelecionadoMs + 59999
+            : NaN;
+        const diaInicioMs = diaEmMilissegundos(dataInicioPersonalizado.value);
+        const diaFimMs = diaEmMilissegundos(dataFimPersonalizado.value);
+
+        if (![inicioMs, fimMs, diaInicioMs, diaFimMs].every(Number.isFinite)) {
+            definirErroPeriodoPersonalizado("Informe datas e horários válidos.");
+            return;
+        }
+        if (inicioMs > fimMs) {
+            definirErroPeriodoPersonalizado("O início deve ser anterior ao fim.");
+            return;
+        }
+
+        const dias = Math.floor((diaFimMs - diaInicioMs) / 86400000) + 1;
+        if (dias < 1 || dias > 31) {
+            definirErroPeriodoPersonalizado("O intervalo deve abranger no máximo 31 dias.");
+            return;
+        }
+
+        intervaloPersonalizado = {
+            inicio: new Date(inicioMs).toISOString(),
+            fim: new Date(fimMs).toISOString(),
+            dataInicio: dataInicioPersonalizado.value,
+            horaInicio: horaInicioPersonalizado.value,
+            dataFim: dataFimPersonalizado.value,
+            horaFim: horaFimPersonalizado.value,
+            dias,
+            duracaoMinutos: Math.max(1, Math.ceil((fimMs - inicioMs) / 60000))
+        };
+        dataSelecionada = intervaloPersonalizado.dataFim;
+        periodoAtual = intervaloPersonalizado.duracaoMinutos;
+        painelPeriodoPersonalizado.hidden = true;
+        definirErroPeriodoPersonalizado("");
+        await carregarDados();
+    });
+
+    cancelarPeriodoPersonalizado.addEventListener("click", function () {
+        painelPeriodoPersonalizado.hidden = true;
+        definirErroPeriodoPersonalizado("");
+        if (!intervaloPersonalizado) {
+            filtroPeriodo.value = String(periodoAnteriorPersonalizado);
+        }
+    });
+
     tbodyTop5Recursos.addEventListener("click", function (evento) {
         const linha = evento.target.closest("tr");
         if (!linha) return;
 
-        const celulaNome = linha.querySelector("td");
-        if (!celulaNome) return;
+        const nomeProcesso = linha.dataset.nomeProcesso;
+        const pid = linha.dataset.pid;
 
-        const textoNome = celulaNome.textContent.trim();
-        const pidMatch = textoNome.match(/PID\s+(\S+)/);
-        const nomeProcesso = textoNome.replace(/\s*\(PID.*/, "").trim();
-        const pid = pidMatch ? pidMatch[1] : null;
-
-        if (pid) {
+        if (nomeProcesso && pid) {
             carregarHistoricoProcesso(nomeProcesso, pid);
         }
     });

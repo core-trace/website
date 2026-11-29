@@ -1156,7 +1156,7 @@
             ...r, nivel: String(r.nivel || "unknown").toLowerCase().trim().replace(/^err$/, "error").replace(/^warning$/, "warn")
         }));
         if (logsUltimas24h) {
-            logsPeriodo = A.ultimas24HorasLogs(referenciaLocal ?? Date.now());
+            logsPeriodo = A.ultimas24HorasLogs(referenciaSuperior() ?? Date.now());
             const formatarCampo = (timestamp) => {
                 const partes = new Intl.DateTimeFormat("en-CA", {
                     timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit",
@@ -1170,7 +1170,7 @@
         }
         $("docker-logs-ultimas24h").classList.toggle("ativo", logsUltimas24h);
         $("docker-logs-ultimas24h").setAttribute("aria-pressed", String(logsUltimas24h));
-        $("docker-logs-descricao").textContent = logsUltimas24h ? "Últimas 24 horas"
+        $("docker-logs-descricao").textContent = logsUltimas24h ? "Últimas 24 horas até a última leitura disponível"
             : logsPeriodo.inicio === null && logsPeriodo.fim === null ? "Histórico completo" : "Período selecionado";
 
         const filtroNivel = $("docker-logs-nivel")?.value || "";
@@ -1182,6 +1182,11 @@
         const consoleLogs = adicionarTexto(painel, "div", "", "docker-console");
         const cabecalho = adicionarTexto(consoleLogs, "div", "", "docker-console-cabecalho");
         adicionarTexto(cabecalho, "span", `stdout / stderr · ${c.nome || "contêiner"}`);
+        if (!visiveis.length) {
+            adicionarTexto(consoleLogs, "p", registros.length
+                ? "Nenhuma mensagem corresponde ao período, nível e busca selecionados."
+                : "Não há mensagens individuais de logs nos resumos carregados para este contêiner.", "docker-console-nota");
+        }
         for (const registro of visiveis) {
             const linha = adicionarTexto(consoleLogs, "div", "", "docker-console-linha");
             const data = new Date(registro.timestamp);

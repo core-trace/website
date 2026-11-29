@@ -55,11 +55,11 @@
 
   /* Tipografia (alinhada ao dashboard inicioDashboard.html) */
   --fonte-principal: "Poppins", Arial, sans-serif;
-  --fonte-tamanho-base: 16px;
-  --fonte-titulo: 34px;
-  --fonte-subtitulo: 17px;
-  --fonte-rotulo: 14px;
-  --fonte-campo: 16px;
+  --fonte-tamanho-base: 18px;
+  --fonte-titulo: clamp(32px, 2.6vw, 40px);
+  --fonte-subtitulo: 20px;
+  --fonte-rotulo: 16px;
+  --fonte-campo: 18px;
   --linha-titulo: 1.25;
   --linha-base: 1.5;
 }
@@ -123,15 +123,6 @@ img, svg { display: block; max-width: 100%; }
   gap: var(--espaco-s);
   flex: 1;
   min-width: 0;
-}
-
-.processos-trilha {
-  font-family: var(--fonte-principal);
-  font-size: var(--fonte-rotulo);
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
-  color: var(--cor-texto-menor);
 }
 
 .processos-titulo {
@@ -348,15 +339,20 @@ img, svg { display: block; max-width: 100%; }
 }
 
 .kpi-card {
+  --kpi-card-acento: #e6e3e0;
   display: flex;
   gap: var(--espaco-m);
   padding: var(--espaco-m) var(--espaco-l);
   border: var(--borda-s);
+  border-top: 3px solid var(--kpi-card-acento);
   border-radius: var(--raio-l);
   background: var(--cor-card);
   align-items: center;
   min-width: 0;
 }
+
+.kpi-card--critico { --kpi-card-acento: var(--cor-coral); }
+.kpi-card--atencao { --kpi-card-acento: var(--cor-ambar); }
 
 .kpi-icone {
   flex-shrink: 0;
@@ -396,17 +392,17 @@ img, svg { display: block; max-width: 100%; }
 
 .kpi-rotulo {
   font-family: var(--fonte-principal);
-  font-size: var(--fonte-rotulo);
-  font-weight: 800;
+  font-size: 18px;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.08em;
   color: var(--cor-texto-menor);
 }
 
 .kpi-valor {
   font-family: var(--fonte-principal);
-  font-size: var(--fonte-titulo);
-  font-weight: 800;
+  font-size: clamp(40px, 3.2vw, 50px);
+  font-weight: 700;
   line-height: var(--linha-titulo);
   color: var(--cor-texto);
   letter-spacing: -0.01em;
@@ -442,7 +438,9 @@ img, svg { display: block; max-width: 100%; }
 }
 
 .kpi-card--erro {
-  border-color: var(--cor-coral);
+  border-right-color: var(--cor-coral);
+  border-bottom-color: var(--cor-coral);
+  border-left-color: var(--cor-coral);
 }
 
 .kpi-card--erro .kpi-subtitulo {
@@ -523,7 +521,7 @@ img, svg { display: block; max-width: 100%; }
   gap: var(--espaco-s);
   padding: var(--espaco-s) var(--espaco-xl);
   background: var(--cor-coral-suave);
-  color: var(--cor-coral-texto);
+  color: #000000;
   font-family: var(--fonte-principal);
   font-size: var(--fonte-subtitulo);
 }
@@ -547,6 +545,10 @@ img, svg { display: block; max-width: 100%; }
 
 .alerta-texto {
   margin: 0;
+}
+
+.alerta-banner:not(.alerta-banner--carregando) .alerta-texto {
+  color: #000000;
 }
 
 /* ---------- Gráficos lado a lado ---------- */
@@ -1114,20 +1116,30 @@ img, svg { display: block; max-width: 100%; }
 }
 
 .tabela-top5 th {
-  padding: var(--espaco-s) var(--espaco-m);
-  background: var(--cor-surface-muted);
+  padding: var(--espaco-m);
+  background: var(--cor-fundo);
   color: var(--cor-texto-menor);
   font-family: var(--fonte-principal);
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
+  font-weight: 500;
   font-size: var(--fonte-rotulo);
-  border-bottom: var(--borda-s);
+}
+
+.tabela-top5 th:first-child {
+  border-radius: 5px 0 0 5px;
+}
+
+.tabela-top5 th:last-child {
+  border-radius: 0 5px 5px 0;
 }
 
 .tabela-top5 td {
   padding: var(--espaco-m);
   border-bottom: var(--borda-s);
+  color: var(--cor-texto);
+}
+
+.tabela-top5 td:first-child {
+  font-weight: 700;
   color: var(--cor-texto);
 }
 
@@ -1283,7 +1295,7 @@ img, svg { display: block; max-width: 100%; }
 
 @media (max-width: 600px) {
   .processos-cabecalho { padding: var(--espaco-m) 0; }
-  .processos-titulo { font-size: 20px; }
+  .processos-titulo { font-size: 22px; }
   .processos-subtitulo { font-size: 13px; }
   .processos-acoes { gap: var(--espaco-s); }
   .processos-status { font-size: 12px; gap: var(--espaco-xs); }

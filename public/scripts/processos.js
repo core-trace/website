@@ -377,7 +377,7 @@
         ];
 
         const processo = processoEmFoco ? `${identidadeProcesso(processoEmFoco)} — ` : "";
-        mostrarErro(`Variação de ${processo}${variacoes.join(" · ")}.`);
+        mostrarErro(`Variação de ${processo}${variacoes.join("         ·         ")}.`);
     }
 
     function mostrarStatusHistorico(mensagem) {

@@ -63,7 +63,7 @@
 
     // O período inteiro é buscado em uma única chamada ao backend.
     const DIAS_HISTORICO = 7;
-    const TEMPO_LIMITE_DASHBOARD_MS = 45000;
+    const TEMPO_LIMITE_DASHBOARD_MS = 120000;
     let controleCarregamentoDashboard = null;
     let geracaoCarregamento = 0;
 
@@ -884,14 +884,39 @@
 
             if (!dados || Number(dados.total || 0) === 0) {
                 renderizar({ processos: [], top5Recursos: [], kpis: null, comparacao: null });
-                const dias = dados && Number(dados.dias) > 0 ? Number(dados.dias) : DIAS_HISTORICO;
-                mostrarErro(
-                    `Nenhuma captura encontrada para este servidor nos últimos ${dias} dias.`
-                );
+                if (dados && dados.consultaInterrompida) {
+                    mostrarErro(
+                        "Tempo limite ao carregar os dados de processos. Tente novamente."
+                    );
+                } else {
+                    const dias = dados && Number(dados.dias) > 0 ? Number(dados.dias) : DIAS_HISTORICO;
+                    mostrarErro(
+                        `Nenhuma captura encontrada para este servidor nos últimos ${dias} dias.`
+                    );
+                }
                 return;
             }
 
             renderizar(dados);
+
+            // O service sinaliza leitura parcial em vez de descartar o problema
+            // no console: o usuário precisa saber que faltou lote/dia.
+            const consultaInterrompida = Boolean(dados.consultaInterrompida);
+            const lotesComErro = Number(dados.lotesComErro || 0);
+            const diasSemDados = Number(dados.diasSemDados || 0);
+            if (consultaInterrompida || lotesComErro > 0 || diasSemDados > 0) {
+                const avisos = [];
+                if (consultaInterrompida) {
+                    avisos.push("consulta interrompida pelo tempo limite");
+                }
+                if (lotesComErro > 0) {
+                    avisos.push(`${lotesComErro} lote(s) não puderam ser lidos`);
+                }
+                if (diasSemDados > 0) {
+                    avisos.push(`${diasSemDados} dia(s) sem captura`);
+                }
+                mostrarErro(`Dados parciais: ${avisos.join(" · ")}.`);
+            }
         } catch (erro) {
             if (geracao !== geracaoCarregamento) return;
             const abortado = tempoEsgotado || (erro && erro.name === "AbortError");

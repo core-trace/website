@@ -55,6 +55,35 @@ function datasDoPeriodo(data, dias) {
     return datas;
 }
 
+// Um dia por vez multiplicava a espera por 7. Este limite devolve o paralelismo
+// que o front tinha antes, sem abrir uma requisição HTTP por dia.
+const CONCORRENCIA_MAXIMA_DIAS = 7;
+// Lotes demais ao mesmo tempo sobrecarregam o S3 e aumentam retries. O limite
+// mantém a leitura rápida sem abrir uma conexão por arquivo do período.
+const CONCORRENCIA_MAXIMA_LOTES = 12;
+// Menor que o timeout do front (120 s): o backend responde com o que já leu.
+const TEMPO_LIMITE_DASHBOARD_MS = 100 * 1000;
+
+async function mapaComConcorrencia(itens, limite, tarefa) {
+    const resultados = new Array(itens.length);
+    let proximo = 0;
+    const total = Math.min(
+        Math.max(1, Number(limite) || 1),
+        Math.max(1, itens.length)
+    );
+
+    async function trabalhador() {
+        while (true) {
+            const indice = proximo++;
+            if (indice >= itens.length) return;
+            resultados[indice] = await tarefa(itens[indice], indice);
+        }
+    }
+
+    await Promise.all(Array.from({ length: total }, trabalhador));
+    return resultados;
+}
+
 function lerCache(cache, chave) {
     const item = cache.get(chave);
     if (!item) return undefined;
@@ -161,54 +190,74 @@ function normalizarAmostra(registro) {
  * Um dia sem captura é ignorado; o resultado mantém as amostras separadas por
  * data para que KPIs, Top 5 e comparativo continuem no dia de referência.
  */
-async function carregarAmostrasPeriodo(mac, datas) {
+async function carregarAmostrasPeriodo(mac, datas, sinal = null) {
     const listaDatas = Array.isArray(datas) ? datas : [datas];
-    if (listaDatas.length === 0) return { amostras: [], porData: new Map() };
+    if (listaDatas.length === 0) {
+        return {
+            amostras: [],
+            porData: new Map(),
+            lotesComErro: 0,
+            diasSemDados: 0,
+            consultaInterrompida: false
+        };
+    }
 
     const chaveCacheLocal = chaveCachePeriodo(mac, listaDatas);
     const emCache = lerCache(cacheAmostras, chaveCacheLocal);
     if (emCache !== undefined) return emCache;
 
     const macNormalizado = processosModel.normalizarMac(mac);
-    const listagens = await Promise.all(listaDatas.map(async data => {
-        try {
-            const chaves = (await processosModel.listarLotesDoDia(macNormalizado, data))
-                .filter(chave => chave.endsWith("capturas.json"));
-            return { data, chaves };
-        } catch (erro) {
-            console.warn(`Não foi possível listar lotes de ${data}:`, erro.message);
-            return { data, chaves: [] };
-        }
-    }));
-
-    const porData = new Map();
-    const amostras = [];
-
-    for (const { data, chaves } of listagens) {
-        // Lê os lotes em paralelo: o tempo total é o do lote mais lento, não a
-        // soma de um GetObject por captura. Um lote que falha é ignorado.
-        const lotes = await Promise.all(chaves.map(chave =>
-            processosModel.buscarConteudoLote(chave).catch(erro => {
-                console.warn(`Não foi possível ler lote ${chave}:`, erro.message);
-                return null;
-            })
-        ));
-
-        const doDia = [];
-        for (const lote of lotes) {
-            if (!lote || !Array.isArray(lote.processos)) continue;
-            for (const registro of lote.processos) {
-                const amostra = normalizarAmostra(registro);
-                if (amostra) doDia.push(amostra);
+    const listagens = await mapaComConcorrencia(
+        listaDatas, CONCORRENCIA_MAXIMA_DIAS, async data => {
+            try {
+                const chaves = (await processosModel.listarLotesDoDia(
+                    macNormalizado, data, sinal
+                )).filter(chave => chave.endsWith("capturas.json"));
+                return { data, chaves };
+            } catch (erro) {
+                console.warn(`Não foi possível listar lotes de ${data}:`, erro.message);
+                return { data, chaves: [] };
             }
         }
+    );
 
+    const leituras = [];
+    for (const { data, chaves } of listagens) {
+        for (const chave of chaves) leituras.push({ data, chave });
+    }
+
+    let lotesComErro = 0;
+    const lotes = await mapaComConcorrencia(
+        leituras, CONCORRENCIA_MAXIMA_LOTES, async ({ data, chave }) => {
+            try {
+                const lote = await processosModel.buscarConteudoLote(chave, sinal);
+                return { data, lote };
+            } catch (erro) {
+                lotesComErro++;
+                console.warn(`Não foi possível ler lote ${chave}:`, erro.message);
+                return { data, lote: null };
+            }
+        }
+    );
+
+    const porData = new Map(listaDatas.map(data => [data, []]));
+    for (const { data, lote } of lotes) {
+        if (!lote || !Array.isArray(lote.processos)) continue;
+        const doDia = porData.get(data);
+        for (const registro of lote.processos) {
+            const amostra = normalizarAmostra(registro);
+            if (amostra) doDia.push(amostra);
+        }
+    }
+
+    const amostras = [];
+    for (const data of listaDatas) {
+        const doDia = porData.get(data);
         doDia.sort(
             (a, b) =>
                 new Date(a.timestamp || 0).getTime() -
                 new Date(b.timestamp || 0).getTime()
         );
-        porData.set(data, doDia);
         amostras.push(...doDia);
     }
 
@@ -218,8 +267,21 @@ async function carregarAmostrasPeriodo(mac, datas) {
             new Date(b.timestamp || 0).getTime()
     );
 
-    const resultado = { amostras, porData };
-    gravarCache(cacheAmostras, chaveCacheLocal, resultado);
+    const diasSemDados = listaDatas.filter(
+        data => (porData.get(data) || []).length === 0
+    ).length;
+    const consultaInterrompida = Boolean(sinal && sinal.aborted);
+    const resultado = {
+        amostras,
+        porData,
+        lotesComErro,
+        diasSemDados,
+        consultaInterrompida
+    };
+
+    // Resultado parcial não pode virar cache: a próxima consulta deve tentar
+    // novamente em vez de repetir dados incompletos por 5 minutos.
+    if (!consultaInterrompida) gravarCache(cacheAmostras, chaveCacheLocal, resultado);
     return resultado;
 }
 
@@ -425,7 +487,7 @@ function calcularReiniciandoLoop(amostras) {
  * O service apenas converte para o formato da tela; não recalcula os picos.
  * Quando o resumo ainda não tem kpis_processos, os picos ficam vazios.
  */
-async function carregarKpisGold(mac, data) {
+async function carregarKpisGold(mac, data, sinal = null) {
     const chaveCacheLocal = chaveCache(mac, data);
     const emCache = lerCache(cacheKpisGold, chaveCacheLocal);
     if (emCache !== undefined) return emCache;
@@ -433,7 +495,8 @@ async function carregarKpisGold(mac, data) {
     try {
         const resumo = await processosModel.buscarResumoDiario(
             processosModel.normalizarMac(mac),
-            data
+            data,
+            sinal
         );
         const valor = resumo && resumo.kpis_processos ? resumo.kpis_processos : null;
         gravarCache(cacheKpisGold, chaveCacheLocal, valor);
@@ -662,37 +725,46 @@ async function obterDashboard(filtros = {}) {
 
     const dias = normalizarDias(filtros.dias);
     const datas = datasDoPeriodo(data, dias);
+    const controle = new AbortController();
+    const timer = setTimeout(() => controle.abort(), TEMPO_LIMITE_DASHBOARD_MS);
 
-    const [limiares, historico] = await Promise.all([
-        resolverLimites(filtros),
-        carregarAmostrasPeriodo(mac, datas)
-    ]);
+    try {
+        const [limiares, historico] = await Promise.all([
+            resolverLimites(filtros),
+            carregarAmostrasPeriodo(mac, datas, controle.signal)
+        ]);
 
-    const dataReferencia = datas.find(d => (historico.porData.get(d) || []).length > 0) || data;
-    const amostrasDoDia = historico.porData.get(dataReferencia) || [];
-    const kpisGold = await carregarKpisGold(mac, dataReferencia);
+        const dataReferencia = datas.find(d => (historico.porData.get(d) || []).length > 0) || data;
+        const amostrasDoDia = historico.porData.get(dataReferencia) || [];
+        const kpisGold = await carregarKpisGold(mac, dataReferencia, controle.signal);
 
-    const kpis = calcularKpis(amostrasDoDia, kpisGold);
-    const top5Recursos = calcularTop5Recursos(amostrasDoDia);
-    const comparacao = compararMomentos(amostrasDoDia);
+        const kpis = calcularKpis(amostrasDoDia, kpisGold);
+        const top5Recursos = calcularTop5Recursos(amostrasDoDia);
+        const comparacao = compararMomentos(amostrasDoDia);
 
-    return {
-        mac,
-        data: dataReferencia,
-        dataConsulta: data,
-        dias,
-        periodo: { inicio: datas[datas.length - 1], fim: datas[0] },
-        diasComDados: datas.filter(d => (historico.porData.get(d) || []).length > 0).length,
-        limiares,
-        kpis,
-        top5Recursos,
-        comparacao,
-        total: historico.amostras.length,
-        ultimaColeta: historico.amostras.length > 0
-            ? historico.amostras[historico.amostras.length - 1].timestamp
-            : null,
-        processos: historico.amostras
-    };
+        return {
+            mac,
+            data: dataReferencia,
+            dataConsulta: data,
+            dias,
+            periodo: { inicio: datas[datas.length - 1], fim: datas[0] },
+            diasComDados: datas.filter(d => (historico.porData.get(d) || []).length > 0).length,
+            diasSemDados: historico.diasSemDados,
+            lotesComErro: historico.lotesComErro,
+            consultaInterrompida: historico.consultaInterrompida || controle.signal.aborted,
+            limiares,
+            kpis,
+            top5Recursos,
+            comparacao,
+            total: historico.amostras.length,
+            ultimaColeta: historico.amostras.length > 0
+                ? historico.amostras[historico.amostras.length - 1].timestamp
+                : null,
+            processos: historico.amostras
+        };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 module.exports = {

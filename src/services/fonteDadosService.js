@@ -2,6 +2,7 @@
 const { S3Client, GetObjectCommand, ListObjectsV2Command } = require("@aws-sdk/client-s3");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { Readable } = require("node:stream");
 const raiz = path.resolve(__dirname, "../../data");
 
 function local() {
@@ -43,13 +44,51 @@ async function executarLocal(comando, opcoes = {}) {
     opcoes.abortSignal?.throwIfAborted();
     const entrada = comando.input;
     if (comando instanceof GetObjectCommand) {
-        let dados;
-        try { dados = await fs.readFile(caminho(entrada.Key), { signal: opcoes.abortSignal }); }
-        catch (erro) {
+        let arquivo;
+        try {
+            arquivo = await fs.open(caminho(entrada.Key), "r");
+            const { size } = await arquivo.stat();
+            let inicio = 0;
+            let fim = size - 1;
+            if (entrada.Range) {
+                const intervalo = /^bytes=(\d*)-(\d*)$/.exec(entrada.Range);
+                if (!intervalo || (!intervalo[1] && !intervalo[2])) {
+                    throw new Error("Intervalo de leitura local inválido.");
+                }
+                if (!intervalo[1]) inicio = Math.max(0, size - Number(intervalo[2]));
+                else {
+                    inicio = Number(intervalo[1]);
+                    if (intervalo[2]) fim = Math.min(fim, Number(intervalo[2]));
+                }
+                if (inicio > fim || inicio >= size) {
+                    const erro = new Error("Intervalo fora do arquivo local.");
+                    erro.name = "InvalidRange";
+                    erro.$metadata = { httpStatusCode: 416 };
+                    throw erro;
+                }
+            }
+            // Alertas pede apenas a cauda: não carrega o lote inteiro na memória.
+            const dados = Buffer.alloc(Math.max(0, fim - inicio + 1));
+            let lidos = 0;
+            while (lidos < dados.length) {
+                opcoes.abortSignal?.throwIfAborted();
+                const { bytesRead } = await arquivo.read(dados, lidos, dados.length - lidos, inicio + lidos);
+                if (!bytesRead) throw new Error("Arquivo local alterado durante a leitura.");
+                lidos += bytesRead;
+            }
+            opcoes.abortSignal?.throwIfAborted();
+            // Atende tanto consumidores de stream quanto os helpers usados nos models.
+            const Body = Readable.from([dados]);
+            Body.transformToString = async () => dados.toString("utf8");
+            Body.transformToByteArray = async () => dados;
+            return { Body, ContentLength: dados.length,
+                ...(entrada.Range ? { ContentRange: `bytes ${inicio}-${fim}/${size}` } : {}) };
+        } catch (erro) {
             if (erro.code === "ENOENT") { erro.name = "NoSuchKey"; erro.$metadata = { httpStatusCode: 404 }; }
             throw erro;
+        } finally {
+            await arquivo?.close();
         }
-        return { Body: { transformToString: async () => dados.toString("utf8"), transformToByteArray: async () => dados } };
     }
     if (comando instanceof ListObjectsV2Command) {
         const prefixo = entrada.Prefix || "client/";

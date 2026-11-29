@@ -279,32 +279,34 @@ async function carregarAmostrasPeriodo(mac, datas, sinal = null) {
     }
 
     let lotesComErro = 0;
-    // Etapa 2: lê os JSON com um limite de concorrência independente da listagem.
-    const lotes = await mapaComConcorrencia(
-        leituras, CONCORRENCIA_MAXIMA_LOTES, async ({ data, chave }) => {
-            try {
-                const lote = await processosModel.buscarConteudoLote(chave, sinal);
-                return { data, lote };
-            } catch (erro) {
-                lotesComErro++;
-                console.warn(`Não foi possível ler lote ${chave}:`, erro.message);
-                return { data, lote: null, erro };
-            }
-        }
-    );
-
-    // Etapa 3: distribui cada amostra normalizada no seu dia de origem.
+    // Garante a entrada do dia antes de processar os lotes em paralelo.
     for (const data of datasPendentes) {
         if (!porData.has(data)) porData.set(data, []);
     }
-    for (const { data, lote } of lotes) {
-        if (!lote || !Array.isArray(lote.processos)) continue;
-        const doDia = porData.get(data);
-        for (const registro of lote.processos) {
-            const amostra = normalizarAmostra(registro);
-            if (amostra) doDia.push(amostra);
+
+    // Etapa 2 e 3 juntas: lê cada lote e já distribui a amostra normalizada
+    // no dia dele, em vez de guardar os lotes inteiros do período todo na
+    // memória pra só depois processar - com 7 dias de captura isso estourava
+    // a RAM da instância (t3.small, 2 GB).
+    const resultadosLotes = await mapaComConcorrencia(
+        leituras, CONCORRENCIA_MAXIMA_LOTES, async ({ data, chave }) => {
+            try {
+                const lote = await processosModel.buscarConteudoLote(chave, sinal);
+                if (lote && Array.isArray(lote.processos)) {
+                    const doDia = porData.get(data);
+                    for (const registro of lote.processos) {
+                        const amostra = normalizarAmostra(registro);
+                        if (amostra) doDia.push(amostra);
+                    }
+                }
+                return { data, erro: null };
+            } catch (erro) {
+                lotesComErro++;
+                console.warn(`Não foi possível ler lote ${chave}:`, erro.message);
+                return { data, erro };
+            }
         }
-    }
+    );
 
     const amostras = [];
     for (const data of listaDatas) {
@@ -325,7 +327,7 @@ async function carregarAmostrasPeriodo(mac, datas, sinal = null) {
     ).length;
     const consultaInterrompida = Boolean(sinal && sinal.aborted);
     const diasComLoteErro = new Set(
-        lotes.filter(item => item.erro).map(item => item.data)
+        resultadosLotes.filter(item => item.erro).map(item => item.data)
     );
     // Um dia só é cacheado se a listagem e todos os seus lotes terminaram sem erro.
     if (!consultaInterrompida) {

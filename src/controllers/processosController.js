@@ -131,10 +131,19 @@ async function obterDashboard(req, res) {
         if (idUsuario) filtros.idUsuario = Number(idUsuario);
 
         const dashboard = await processosService.obterDashboard(filtros);
-        cacheDashboardPorChave.set(chaveCache, { quando: Date.now(), dashboard });
+        // Resposta interrompida pelo prazo é parcial: não pode ficar em cache.
+        if (!dashboard.consultaInterrompida) {
+            cacheDashboardPorChave.set(chaveCache, { quando: Date.now(), dashboard });
+        }
         return res.json(dashboard);
     } catch (erro) {
         console.error("Erro ao obter dashboard de processos:", erro.message);
+        const timeout = erro.name === "TimeoutError" || /abort|timeout|tempo limite/i.test(erro.message || "");
+        if (timeout) {
+            return res.status(504).json({
+                erro: "Tempo limite ao consultar os dados de processos."
+            });
+        }
         return res.status(500).json({ erro: "Não foi possível carregar o dashboard de processos." });
     }
 }

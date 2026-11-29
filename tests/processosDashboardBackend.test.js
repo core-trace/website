@@ -6,7 +6,22 @@
 const assert = require("node:assert/strict");
 const Module = require("node:module");
 
-const chamadas = { listar: [], lotes: [], resumo: [], servidores: [] };
+const chamadas = {
+    listar: [],
+    lotes: [],
+    resumo: [],
+    servidores: [],
+    sinaisListar: [],
+    sinaisLote: [],
+    sinaisResumo: []
+};
+const avisos = [];
+let listagensAtivas = 0;
+let maxListagensAtivas = 0;
+let lotesAtivos = 0;
+let maxLotesAtivos = 0;
+const warnOriginal = console.warn;
+console.warn = mensagem => avisos.push(String(mensagem));
 
 function stubModulo(caminho, exports) {
     const resolvido = require.resolve(caminho);
@@ -29,15 +44,33 @@ function amostra(tempo, pid, cpu) {
 
 stubModulo("../src/models/processosModel", {
     normalizarMac: mac => String(mac || "").trim().toUpperCase(),
-    listarLotesDoDia: async (mac, data) => {
+    listarLotesDoDia: async (mac, data, sinal) => {
+        chamadas.sinaisListar.push(sinal);
+        listagensAtivas++;
+        maxListagensAtivas = Math.max(maxListagensAtivas, listagensAtivas);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        listagensAtivas--;
         chamadas.listar.push({ mac, data });
+        // Cenário separado para medir o limite de concorrência dos lotes.
+        if (mac === "CONCORRENTE") {
+            return Array.from({ length: 30 }, (_, indice) =>
+                `client/lotes/maquina=${mac}/data=${data}/lote=${indice}/capturas.json`
+            );
+        }
         // Dia sem captura: o dashboard deve continuar com os demais.
         if (data === "2026-11-24") return [];
         return [`client/lotes/maquina=${mac}/data=${data}/capturas.json`];
     },
-    buscarConteudoLote: async chave => {
+    buscarConteudoLote: async (chave, sinal) => {
         chamadas.lotes.push(chave);
+        chamadas.sinaisLote.push(sinal);
+        lotesAtivos++;
+        maxLotesAtivos = Math.max(maxLotesAtivos, lotesAtivos);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        lotesAtivos--;
         const data = chave.match(/data=(\d{4}-\d{2}-\d{2})/)[1];
+        // Lote abortado por timeout: vira dado parcial, não erro silencioso.
+        if (data === "2026-11-22") throw new Error("aborted");
         return {
             processos: [
                 amostra(`${data}T10:00:00Z`, 10, 20),
@@ -45,7 +78,8 @@ stubModulo("../src/models/processosModel", {
             ]
         };
     },
-    buscarResumoDiario: async (mac, data) => {
+    buscarResumoDiario: async (mac, data, sinal) => {
+        chamadas.sinaisResumo.push(sinal);
         chamadas.resumo.push({ mac, data });
         return {
             kpis_processos: {
@@ -103,23 +137,55 @@ function filtros(data, dias) {
     const dashboard = await service.obterDashboard(filtros("2026-11-27", 7));
 
     assert.equal(chamadas.listar.length, 7, "uma listagem por dia, feita no backend");
+    assert.equal(maxListagensAtivas, 7,
+        "os 7 dias são processados em paralelo, não sequencialmente");
     assert.equal(chamadas.lotes.length, 6, "dia sem captura não gera leitura de lote");
     assert.equal(dashboard.dias, 7);
     assert.equal(dashboard.dataConsulta, "2026-11-27");
     assert.equal(dashboard.periodo.fim, "2026-11-27");
     assert.equal(dashboard.periodo.inicio, "2026-11-21");
-    assert.equal(dashboard.diasComDados, 6);
-    assert.equal(dashboard.total, 12, "todas as amostras do período voltam na resposta");
-    assert.equal(dashboard.processos.length, 12);
+    assert.equal(dashboard.diasComDados, 5);
+    assert.equal(dashboard.diasSemDados, 2, "dia vazio e dia com lote abortado são contados");
+    assert.equal(dashboard.lotesComErro, 1, "lote abortado é informado na resposta");
+    assert(avisos.some(aviso => aviso.includes("2026-11-22")),
+        "o lote abortado continua sendo registrado no console");
+    assert.equal(dashboard.total, 10, "as amostras dos lotes bons voltam na resposta");
+    assert.equal(dashboard.processos.length, 10);
     assert.equal(dashboard.data, "2026-11-27", "KPIs ficam no dia de referência");
     assert.equal(chamadas.resumo.at(-1).data, "2026-11-27");
     assert.equal(dashboard.kpis.picoCpu.valor, 88, "pico da Gold é preservado");
     assert.equal(dashboard.top5Recursos.length, 1, "Top 5 usa só o dia de referência");
     assert.equal(dashboard.comparacao.momentoA, "2026-11-27T10:00:00Z");
+    assert.equal(dashboard.consultaInterrompida, false,
+        "consulta concluída não é marcada como interrompida");
+    assert(chamadas.sinaisListar.every(sinal => sinal instanceof AbortSignal),
+        "listagem recebe o sinal de prazo total");
+    assert(chamadas.sinaisLote.every(sinal => sinal instanceof AbortSignal),
+        "leitura de lote recebe o sinal de prazo total");
+    assert(chamadas.sinaisResumo.every(sinal => sinal instanceof AbortSignal),
+        "resumo Gold recebe o sinal de prazo total");
+
+    // Muitos lotes no mesmo dia: a leitura precisa respeitar o limite global.
+    maxLotesAtivos = 0;
+    const concorrente = await service.carregarAmostrasPeriodo(
+        "CONCORRENTE", ["2026-11-27"]
+    );
+    assert.equal(concorrente.amostras.length, 60,
+        "30 lotes com duas amostras cada");
+    assert(maxLotesAtivos >= 2 && maxLotesAtivos <= 12,
+        "lotes são lidos com concorrência limitada");
+
+    const controleInterrompido = new AbortController();
+    controleInterrompido.abort();
+    const interrompido = await service.carregarAmostrasPeriodo(
+        "INTERROMPIDO", ["2026-11-27"], controleInterrompido.signal
+    );
+    assert.equal(interrompido.consultaInterrompida, true,
+        "prazo esgotado marca a resposta como interrompida");
 
     const semDia = await service.obterDashboard(filtros("2026-11-24", 3));
     assert.equal(semDia.data, "2026-11-23", "dia sem captura usa o mais recente com dados");
-    assert.equal(semDia.total, 4);
+    assert.equal(semDia.total, 2, "o lote abortado de 22 não entra no fallback");
     assert.equal(chamadas.resumo.at(-1).data, "2026-11-23");
 
     const umDia = await service.carregarAmostras("aa:bb", "2026-11-27");
@@ -135,14 +201,32 @@ function filtros(data, dias) {
         query: { mac: "AA:BB", data: "2026-11-27", dias: "7", empresa: "1", usuario: "1" }
     }, res);
     assert.equal(status, 200);
-    assert.equal(corpo.total, 12, "a rota devolve o período inteiro em uma resposta");
+    assert.equal(corpo.total, 10, "a rota devolve o período inteiro em uma resposta");
     assert.equal(corpo.dias, 7);
+    assert.equal(corpo.lotesComErro, 1);
 
     await controller.obterDashboard({
         query: { mac: "AA:BB", data: "2026-11-27", dias: "1", empresa: "1", usuario: "1" }
     }, res);
     assert.equal(corpo.total, 2, "cache distingue períodos diferentes");
 
+    const obterOriginal = service.obterDashboard;
+    service.obterDashboard = async () => {
+        const erro = new Error("aborted");
+        erro.name = "TimeoutError";
+        throw erro;
+    };
+    const errorOriginal = console.error;
+    console.error = () => {};
+    await controller.obterDashboard({
+        query: { mac: "AA:BB", data: "2026-11-20", dias: "1", empresa: "1", usuario: "1" }
+    }, res);
+    console.error = errorOriginal;
+    service.obterDashboard = obterOriginal;
+    assert.equal(status, 504, "timeout do service vira 504");
+    assert(corpo.erro.includes("Tempo limite"), "a mensagem de timeout é objetiva");
+
+    console.warn = warnOriginal;
     console.log("processosDashboardBackend: todos os testes passaram.");
 })().catch(erro => {
     console.error(erro);

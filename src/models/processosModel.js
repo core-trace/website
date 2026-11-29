@@ -4,6 +4,8 @@ const {
     GetObjectCommand
 } = require("@aws-sdk/client-s3");
 
+// Este model só conhece os caminhos Gold; decisões sobre dados parciais e cache
+// ficam no service, que consome estas operações.
 const s3 = new S3Client({
     region: process.env.AWS_REGION || "us-east-1"
 });
@@ -12,6 +14,18 @@ const BUCKET = process.env.BUCKET_DADOS_GOLD || "bucket-coretrace";
 
 const PREFIXO_LOTES = "client/lotes/";
 const PREFIXO_RESUMOS = "client/resumos/";
+
+const TEMPO_LIMITE_S3_MS = 90 * 1000;
+
+// Cada operação tem prazo próprio e também respeita o cancelamento da dashboard.
+function opcoesS3(sinal = null) {
+    const timeout = AbortSignal.timeout(TEMPO_LIMITE_S3_MS);
+    return {
+        abortSignal: sinal
+            ? AbortSignal.any([timeout, sinal])
+            : timeout
+    };
+}
 
 function normalizarMac(enderecoMac) {
     return String(enderecoMac || "").trim().toUpperCase();
@@ -35,7 +49,8 @@ async function listarServidores() {
                     Bucket: BUCKET,
                     Prefix: `${prefixo}maquina=`,
                     ContinuationToken: token
-                })
+                }),
+                opcoesS3()
             );
 
             for (const arquivo of resposta.Contents || []) {
@@ -57,11 +72,12 @@ async function listarServidores() {
  * Busca o resumo diário de um servidor em uma data.
  * Caminho: client/resumos/maquina=<MAC>/data=<DATA>/resumo.json
  */
-async function buscarResumoDiario(enderecoMac, data) {
+async function buscarResumoDiario(enderecoMac, data, sinal = null) {
     const mac = normalizarMac(enderecoMac);
     const chave = `${PREFIXO_RESUMOS}maquina=${mac}/data=${data}/resumo.json`;
     const resposta = await s3.send(
-        new GetObjectCommand({ Bucket: BUCKET, Key: chave })
+        new GetObjectCommand({ Bucket: BUCKET, Key: chave }),
+        opcoesS3(sinal)
     );
     const texto = await resposta.Body.transformToString();
     return JSON.parse(texto);
@@ -71,19 +87,21 @@ async function buscarResumoDiario(enderecoMac, data) {
  * Lista as chaves dos lotes de captura de um servidor/dia.
  * Prefixo: client/lotes/maquina=<MAC>/data=<DATA>/
  */
-async function listarLotesDoDia(enderecoMac, data) {
+async function listarLotesDoDia(enderecoMac, data, sinal = null) {
     const mac = normalizarMac(enderecoMac);
     const prefixo = `${PREFIXO_LOTES}maquina=${mac}/data=${data}/`;
     const chaves = [];
     let token;
 
+    // O token permite percorrer prefixos que tenham mais de uma página de objetos.
     do {
         const resposta = await s3.send(
             new ListObjectsV2Command({
                 Bucket: BUCKET,
                 Prefix: prefixo,
                 ContinuationToken: token
-            })
+            }),
+            opcoesS3(sinal)
         );
 
         for (const arquivo of resposta.Contents || []) {
@@ -99,9 +117,11 @@ async function listarLotesDoDia(enderecoMac, data) {
 /**
  * Busca o conteúdo JSON de um lote específico.
  */
-async function buscarConteudoLote(chave) {
+async function buscarConteudoLote(chave, sinal = null) {
+    // Não captura erros aqui: o service precisa contar e expor falhas por lote.
     const resposta = await s3.send(
-        new GetObjectCommand({ Bucket: BUCKET, Key: chave })
+        new GetObjectCommand({ Bucket: BUCKET, Key: chave }),
+        opcoesS3(sinal)
     );
     const texto = await resposta.Body.transformToString();
     return JSON.parse(texto);

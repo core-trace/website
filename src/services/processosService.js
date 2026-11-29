@@ -1,6 +1,10 @@
 const processosModel = require("../models/processosModel");
 const servidorModel = require("../models/servidorModel");
 
+// ---------------------------------------------------------------------------
+// Configuração, datas e cache
+// ---------------------------------------------------------------------------
+
 /**
  * Limiares padrão quando não há perfil de servidor no banco (ou não foram
  * informados idEmpresa/idUsuario). CPU de processo NÃO é limitada a 100%:
@@ -10,6 +14,124 @@ const LIMIARES_PADRAO = {
     cpu: { atencao: 60, critico: 90 },
     rssGb: { atencao: 2.0, critico: 2.5 }
 };
+
+// Os lotes do Gold podem ter vários MB; sem cache cada recarga da tela
+// baixaria novamente o mesmo JSON do S3.
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const DIAS_PADRAO_DASHBOARD = 7;
+const MAX_DIAS_DASHBOARD = 31;
+const DURACAO_DIA_MS = 24 * 60 * 60 * 1000;
+const cacheAmostras = new Map();
+const cacheAmostrasPorDia = new Map();
+const cacheKpisGold = new Map();
+
+// Normalizar o MAC mantém uma chave de cache única para formatos equivalentes.
+function chaveCache(mac, data) {
+    return `${processosModel.normalizarMac(mac)}|${data}`;
+}
+
+function chaveCachePeriodo(mac, datas) {
+    return `${processosModel.normalizarMac(mac)}|${datas.join(",")}`;
+}
+
+/** Aplica o padrão de sete dias e limita consultas a no máximo 31 dias. */
+function normalizarDias(dias) {
+    if (dias === undefined || dias === null || dias === "") return DIAS_PADRAO_DASHBOARD;
+    const numero = Number(dias);
+    if (!Number.isSafeInteger(numero) || numero < 1 || numero > MAX_DIAS_DASHBOARD) {
+        throw new Error(`Informe de 1 a ${MAX_DIAS_DASHBOARD} dias.`);
+    }
+    return numero;
+}
+
+/**
+ * Gera datas UTC sem permitir que datas impossíveis sejam corrigidas pelo
+ * JavaScript (por exemplo, 31 de fevereiro virar uma data de março).
+ */
+function datasDoPeriodo(data, dias) {
+    const partes = String(data || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!partes) throw new Error("Data inválida.");
+
+    const referencia = Date.UTC(Number(partes[1]), Number(partes[2]) - 1, Number(partes[3]));
+    if (!Number.isFinite(referencia) ||
+        new Date(referencia).toISOString().slice(0, 10) !== String(data)) {
+        throw new Error("Data inválida.");
+    }
+
+    const quantidade = normalizarDias(dias);
+    const datas = [];
+    for (let i = 0; i < quantidade; i++) {
+        datas.push(new Date(referencia - i * DURACAO_DIA_MS).toISOString().slice(0, 10));
+    }
+    return datas;
+}
+
+function normalizarIntervaloPersonalizado(inicio, fim) {
+    if (inicio == null && fim == null) return null;
+    if (typeof inicio !== "string" || typeof fim !== "string") {
+        throw new Error("Informe início e fim do intervalo personalizado.");
+    }
+
+    const inicioMs = Date.parse(inicio);
+    const fimMs = Date.parse(fim);
+    if (!Number.isFinite(inicioMs) || !Number.isFinite(fimMs) || inicioMs > fimMs) {
+        throw new Error("Intervalo personalizado inválido.");
+    }
+
+    return { inicio: inicioMs, fim: fimMs };
+}
+
+// Um dia por vez multiplicava a espera por 7. Este limite devolve o paralelismo
+// que o front tinha antes, sem abrir uma requisição HTTP por dia.
+const CONCORRENCIA_MAXIMA_DIAS = 7;
+// Lotes demais ao mesmo tempo sobrecarregam o S3 e aumentam retries. O limite
+// mantém a leitura rápida sem abrir uma conexão por arquivo do período.
+const CONCORRENCIA_MAXIMA_LOTES = 12;
+// Menor que o timeout do front (120 s): o backend responde com o que já leu.
+const TEMPO_LIMITE_DASHBOARD_MS = 100 * 1000;
+
+/**
+ * Executa tarefas com limite de trabalhadores e mantém a ordem de entrada
+ * no array de resultados, mesmo quando as tarefas terminam fora de ordem.
+ */
+async function mapaComConcorrencia(itens, limite, tarefa) {
+    const resultados = new Array(itens.length);
+    let proximo = 0;
+    const total = Math.min(
+        Math.max(1, Number(limite) || 1),
+        Math.max(1, itens.length)
+    );
+
+    async function trabalhador() {
+        while (true) {
+            const indice = proximo++;
+            if (indice >= itens.length) return;
+            resultados[indice] = await tarefa(itens[indice]);
+        }
+    }
+
+    await Promise.all(Array.from({ length: total }, trabalhador));
+    return resultados;
+}
+
+function lerCache(cache, chave) {
+    const item = cache.get(chave);
+    if (!item) return undefined;
+    // Expira sob demanda: entradas antigas são removidas quando consultadas.
+    if (Date.now() - item.tempo > CACHE_TTL_MS) {
+        cache.delete(chave);
+        return undefined;
+    }
+    return item.valor;
+}
+
+function gravarCache(cache, chave, valor) {
+    cache.set(chave, { tempo: Date.now(), valor });
+}
+
+// ---------------------------------------------------------------------------
+// Normalização das leituras Gold
+// ---------------------------------------------------------------------------
 
 function extrairValor(leitura) {
     if (!leitura || typeof leitura !== "object") return null;
@@ -99,27 +221,95 @@ function normalizarAmostra(registro) {
 }
 
 /**
- * Carrega todas as amostras de processo de um servidor em um dia,
- * juntando todos os lotes (capturas.json) e ordenando por timestamp.
+ * Lê e normaliza os lotes de um período. Devolve também amostras agrupadas
+ * por dia e contadores separados para dias sem captura, erros e cancelamento.
+ * Só resultados completos entram no cache; falhas temporárias podem ser tentadas de novo.
  */
-async function carregarAmostras(mac, data) {
+async function carregarAmostrasPeriodo(mac, datas, sinal = null) {
+    const listaDatas = Array.isArray(datas) ? datas : [datas];
+    if (listaDatas.length === 0) {
+        return {
+            amostras: [],
+            porData: new Map(),
+            lotesComErro: 0,
+            diasComErro: 0,
+            diasSemDados: 0,
+            consultaInterrompida: false
+        };
+    }
+
+    // Reusa primeiro o período inteiro; se faltar, reaproveita os dias já lidos.
+    const chaveCacheLocal = chaveCachePeriodo(mac, listaDatas);
+    const emCache = lerCache(cacheAmostras, chaveCacheLocal);
+    if (emCache !== undefined) return emCache;
+
     const macNormalizado = processosModel.normalizarMac(mac);
-    const chaves = (await processosModel.listarLotesDoDia(macNormalizado, data))
-        .filter(chave => chave.endsWith("capturas.json"));
+    const porData = new Map();
+    const datasPendentes = [];
+    for (const data of listaDatas) {
+        const amostrasCacheadas = lerCache(
+            cacheAmostrasPorDia, chaveCache(macNormalizado, data)
+        );
+        if (amostrasCacheadas === undefined) {
+            datasPendentes.push(data);
+        } else {
+            porData.set(data, [...amostrasCacheadas]);
+        }
+    }
 
-    // Busca todos os lotes do dia em paralelo em vez de um por vez - num dia
-    // com bastante captura (o dia do incidente, por exemplo), isso era
-    // dezenas de chamadas sequenciais ao S3 e deixava a tela bem lenta pra abrir.
-    const lotes = await Promise.all(chaves.map(chave => processosModel.buscarConteudoLote(chave)));
+    // Etapa 1: lista em paralelo os objetos de cada dia, registrando falhas por data.
+    const listagens = await mapaComConcorrencia(
+        datasPendentes, CONCORRENCIA_MAXIMA_DIAS, async data => {
+            try {
+                const chaves = (await processosModel.listarLotesDoDia(
+                    macNormalizado, data, sinal
+                )).filter(chave => chave.endsWith("capturas.json"));
+                return { data, chaves };
+            } catch (erro) {
+                console.warn(`Não foi possível listar lotes de ${data}:`, erro.message);
+                return { data, chaves: [], erro };
+            }
+        }
+    );
 
-    const amostras = [];
-    for (const lote of lotes) {
+    const diasComErro = listagens.filter(item => item.erro).length;
+    const leituras = [];
+    for (const { data, chaves } of listagens) {
+        for (const chave of chaves) leituras.push({ data, chave });
+    }
+
+    let lotesComErro = 0;
+    // Etapa 2: lê os JSON com um limite de concorrência independente da listagem.
+    const lotes = await mapaComConcorrencia(
+        leituras, CONCORRENCIA_MAXIMA_LOTES, async ({ data, chave }) => {
+            try {
+                const lote = await processosModel.buscarConteudoLote(chave, sinal);
+                return { data, lote };
+            } catch (erro) {
+                lotesComErro++;
+                console.warn(`Não foi possível ler lote ${chave}:`, erro.message);
+                return { data, lote: null, erro };
+            }
+        }
+    );
+
+    // Etapa 3: distribui cada amostra normalizada no seu dia de origem.
+    for (const data of datasPendentes) {
+        if (!porData.has(data)) porData.set(data, []);
+    }
+    for (const { data, lote } of lotes) {
         if (!lote || !Array.isArray(lote.processos)) continue;
-
+        const doDia = porData.get(data);
         for (const registro of lote.processos) {
             const amostra = normalizarAmostra(registro);
-            if (amostra) amostras.push(amostra);
+            if (amostra) doDia.push(amostra);
         }
+    }
+
+    const amostras = [];
+    for (const data of listaDatas) {
+        const doDia = porData.get(data);
+        amostras.push(...doDia);
     }
 
     amostras.sort(
@@ -128,18 +318,62 @@ async function carregarAmostras(mac, data) {
             new Date(b.timestamp || 0).getTime()
     );
 
-    return amostras;
+    // Dia vazio é diferente de falha: só conta como vazio quando a listagem deu certo.
+    const diasSemDados = listaDatas.filter(
+        data => !listagens.find(item => item.data === data && item.erro) &&
+            (porData.get(data) || []).length === 0
+    ).length;
+    const consultaInterrompida = Boolean(sinal && sinal.aborted);
+    const diasComLoteErro = new Set(
+        lotes.filter(item => item.erro).map(item => item.data)
+    );
+    // Um dia só é cacheado se a listagem e todos os seus lotes terminaram sem erro.
+    if (!consultaInterrompida) {
+        for (const data of datasPendentes) {
+            if (listagens.some(item => item.data === data && item.erro) ||
+                diasComLoteErro.has(data)) {
+                continue;
+            }
+            gravarCache(
+                cacheAmostrasPorDia,
+                chaveCache(macNormalizado, data),
+                porData.get(data) || []
+            );
+        }
+    }
+    const resultado = {
+        amostras,
+        porData,
+        lotesComErro,
+        diasComErro,
+        diasSemDados,
+        consultaInterrompida
+    };
+
+    // Resultado parcial não pode virar cache: a próxima consulta deve tentar
+    // novamente em vez de repetir dados incompletos por 5 minutos.
+    if (!consultaInterrompida && diasComErro === 0 && lotesComErro === 0) {
+        gravarCache(cacheAmostras, chaveCacheLocal, resultado);
+    }
+    return resultado;
+}
+
+/** Mantém a API de um dia usada pela rota /dados. */
+async function carregarAmostras(mac, data) {
+    const historico = await carregarAmostrasPeriodo(mac, [data]);
+    return historico.amostras;
 }
 
 /**
- * Resolve os limiares a usar: do perfil do servidor no banco, se disponível;
- * senão, os padrões.
+ * Usa os limiares configurados nos componentes do servidor. Sem perfil ou
+ * sem IDs válidos, conserva os padrões usados pela dashboard.
  */
 async function resolverLimites(filtros = {}) {
     const mac = String(filtros.mac || filtros.servidor || "").trim();
     const empresa = Number(filtros.empresa);
     const usuario = Number(filtros.usuario);
 
+    // Sem empresa e usuário não é possível localizar com segurança o perfil do servidor.
     if (
         mac &&
         Number.isSafeInteger(empresa) &&
@@ -156,6 +390,7 @@ async function resolverLimites(filtros = {}) {
                     mac.toUpperCase()
             );
             if (servidor && servidor.componentes) {
+                // Copia os padrões antes de aplicar configurações específicas do servidor.
                 const cpuComp = servidor.componentes.find(
                     (c) =>
                         String(c.coluna || "").toLowerCase() ===
@@ -170,6 +405,8 @@ async function resolverLimites(filtros = {}) {
                     cpu: { ...LIMIARES_PADRAO.cpu },
                     rssGb: { ...LIMIARES_PADRAO.rssGb }
                 };
+
+                // Cada componente pode sobrescrever atenção e crítico separadamente.
                 if (cpuComp) {
                     if (cpuComp.atencao != null)
                         limiares.cpu.atencao = Number(cpuComp.atencao);
@@ -184,50 +421,40 @@ async function resolverLimites(filtros = {}) {
                 }
                 return limiares;
             }
-        } catch (e) {
-            // falha ao ler perfil -> usa padrões
+        } catch (erro) {
+            console.warn(
+                "Não foi possível carregar os limiares do perfil; usando padrões:",
+                erro.message
+            );
         }
     }
 
     return { ...LIMIARES_PADRAO };
 }
 
-function ehCritico(cpu, memoria, limiares) {
-    const cpuCritico =
-        cpu != null && limiares.cpu.critico != null && cpu >= limiares.cpu.critico;
-    const ramCritico =
-        memoria != null &&
-        limiares.rssGb.critico != null &&
-        memoria >= limiares.rssGb.critico;
-    return cpuCritico || ramCritico;
-}
-
-function ehAtencao(cpu, memoria, limiares) {
-    const cpuAtencao =
-        cpu != null && limiares.cpu.atencao != null && cpu >= limiares.cpu.atencao;
-    const ramAtencao =
-        memoria != null &&
-        limiares.rssGb.atencao != null &&
-        memoria >= limiares.rssGb.atencao;
-    return cpuAtencao || ramAtencao;
-}
+// ---------------------------------------------------------------------------
+// Regras de negócio da dashboard
+// ---------------------------------------------------------------------------
 
 /**
  * Identifica processos que reiniciaram em loop no período.
  *
  * Quando o lote traz CREATE_TIME (campo do psutil preservado em "extras"), uma
- * mudança entre janelas consecutivas da mesma chave nome+PID é um reinício.
+ * mudança no mesmo nome+PID é evidência direta de reinício.
  * Nos lotes atuais o agente não grava CREATE_TIME; nesse caso usamos o fallback
  * por troca de PID entre janelas, apenas para nomes com um PID por janela —
  * assim não confundimos reinício com processos multi-instância (ex.: navegador).
  */
 function calcularReiniciandoLoop(amostras) {
+    // O caminho preferido compara CREATE_TIME para a mesma combinação nome + PID.
     const porIdentidade = new Map();
+    // O fallback compara os PIDs de cada nome em cada instante de captura.
     const porNome = new Map();
 
     for (const amostra of amostras) {
         if (!amostra.nome || amostra.pid == null) continue;
 
+        // Mantém as séries por nome+PID e, em paralelo, os PIDs de cada captura.
         const chave = `${amostra.nome} | PID ${amostra.pid}`;
         if (!porIdentidade.has(chave)) porIdentidade.set(chave, []);
         porIdentidade.get(chave).push(amostra);
@@ -270,6 +497,7 @@ function calcularReiniciandoLoop(amostras) {
         }
     }
 
+    // Sem CREATE_TIME, só troca de PID é confiável se o nome não for multi-instância.
     for (const [nome, janelas] of porNome) {
         // Nomes com mais de um PID na mesma janela não permitem distinguir
         // reinício de concorrência sem CREATE_TIME.
@@ -309,8 +537,7 @@ function calcularReiniciandoLoop(amostras) {
         }
     }
 
-    // Troca de PID isolada pode ser só substituição eventual; uma variação de
-    // CREATE_TIME, por ser medida direta da criação, já basta para sinalizar.
+    // PID precisa trocar duas vezes para indicar loop; CREATE_TIME já prova um reinício.
     const emLoop = candidatos.filter(
         c => c.reinicios >= 2 || (c.metodo === "create_time" && c.reinicios >= 1)
     );
@@ -327,11 +554,16 @@ function calcularReiniciandoLoop(amostras) {
  * O service apenas converte para o formato da tela; não recalcula os picos.
  * Quando o resumo ainda não tem kpis_processos, os picos ficam vazios.
  */
-async function carregarKpisGold(mac, data) {
+async function carregarKpisGold(mac, data, sinal = null) {
+    const chaveCacheLocal = chaveCache(mac, data);
+    const emCache = lerCache(cacheKpisGold, chaveCacheLocal);
+    if (emCache !== undefined) return emCache;
+
     try {
         const resumo = await processosModel.buscarResumoDiario(
             processosModel.normalizarMac(mac),
-            data
+            data,
+            sinal
         );
         return resumo && resumo.kpis_processos ? resumo.kpis_processos : null;
     } catch (erro) {
@@ -384,6 +616,7 @@ function picoDaGold(destaque, amostras, campoValor, comRss = false) {
 function picosDaGold(kpisGold, amostras) {
     if (!kpisGold || typeof kpisGold !== "object") return { memoria: null, cpu: null };
 
+    // Os valores vêm do resumo Gold; as amostras completam usuário e RSS do destaque.
     return {
         memoria: picoDaGold(
             kpisGold.pico_memoria && kpisGold.pico_memoria.destaque,
@@ -412,10 +645,41 @@ function calcularKpis(amostras, kpisGold = null) {
     };
 }
 
+function picoDasAmostras(amostras, metrica, campoValido, comRss = false) {
+    let pico = null;
+    for (const amostra of amostras) {
+        const valor = Number(amostra[metrica]);
+        if (amostra[campoValido] === false ||
+            amostra[metrica] == null ||
+            !Number.isFinite(valor) ||
+            (pico && valor < pico.valor)) {
+            continue;
+        }
+
+        pico = {
+            valor,
+            unidade: "%",
+            nome: amostra.nome || "desconhecido",
+            pid: amostra.pid || "--",
+            usuario: amostra.usuario || null,
+            timestamp: amostra.timestamp
+        };
+        if (comRss && amostra.rssBytes != null) pico.rssBytes = amostra.rssBytes;
+    }
+    return pico;
+}
+
+function calcularKpisDoIntervalo(amostras) {
+    return {
+        reiniciandoLoop: calcularReiniciandoLoop(amostras),
+        picoMemoria: picoDasAmostras(amostras, "memoria", "memoriaValida", true),
+        picoCpu: picoDasAmostras(amostras, "cpu", "valido")
+    };
+}
+
 /**
- * Agrupa amostras por nome + PID e calcula o Top 5 processos que mais
- * utilizam recursos no dia, com base no valor máximo observado de CPU e
- * memória. Não depende de limiares de atenção/crítico.
+ * Agrupa por nome + PID e ordena pelos máximos do conjunto recebido. O ranking não representa
+ * severidade: identifica os processos que mais consumiram CPU e memória.
  */
 function calcularTop5Recursos(amostras) {
     const grupos = new Map();
@@ -518,6 +782,7 @@ function compararMomentos(amostras) {
     };
 }
 
+// Compara médias apenas de leituras válidas; status inválido não vira zero.
 function mediaValores(grupo, metrica) {
     const validos = grupo.filter((p) => {
         const v = metrica === "cpu" ? p.cpu : p.memoria;
@@ -530,7 +795,8 @@ function mediaValores(grupo, metrica) {
 }
 
 /**
- * Monta a resposta agregada para a tela de processos.
+ * Monta a resposta agregada para a tela de processos. Períodos predefinidos
+ * usam o dia mais recente em KPIs/ranking; o personalizado consolida o intervalo.
  */
 async function obterDashboard(filtros = {}) {
     const { mac, data } = filtros;
@@ -538,32 +804,108 @@ async function obterDashboard(filtros = {}) {
         throw new Error("Parâmetros 'mac' e 'data' são obrigatórios.");
     }
 
-    const limiares = await resolverLimites(filtros);
-    const amostras = await carregarAmostras(mac, data);
-    const kpisGold = await carregarKpisGold(mac, data);
+    // Monta a janela antes de consultar: a data recebida é o fim do período.
+    const dias = normalizarDias(filtros.dias);
+    const datas = datasDoPeriodo(data, dias);
+    const intervalo = normalizarIntervaloPersonalizado(filtros.inicio, filtros.fim);
+    const controle = new AbortController();
+    const timer = setTimeout(() => controle.abort(), TEMPO_LIMITE_DASHBOARD_MS);
 
-    const kpis = calcularKpis(amostras, kpisGold);
-    const top5Recursos = calcularTop5Recursos(amostras);
-    const comparacao = compararMomentos(amostras);
+    try {
+        const [limiares, historico] = await Promise.all([
+            resolverLimites(filtros),
+            carregarAmostrasPeriodo(mac, datas, controle.signal)
+        ]);
 
-    return {
-        mac,
-        data,
-        limiares,
-        kpis,
-        top5Recursos,
-        comparacao,
-        total: amostras.length,
-        ultimaColeta: amostras.length > 0 ? amostras[amostras.length - 1].timestamp : null,
-        processos: amostras
-    };
+        const estaNoIntervalo = amostra => {
+            if (!intervalo) return true;
+            const instante = Date.parse(amostra.timestamp);
+            return Number.isFinite(instante) &&
+                instante >= intervalo.inicio && instante <= intervalo.fim;
+        };
+        const amostrasDoIntervalo = intervalo
+            ? historico.amostras.filter(estaNoIntervalo)
+            : historico.amostras;
+        const temDadosNoDia = dia =>
+            (historico.porData.get(dia) || []).some(estaNoIntervalo);
+
+        // Períodos personalizados consolidam as capturas exatas selecionadas.
+        // Filtros predefinidos mantêm KPIs e ranking do dia de referência.
+        const dataReferencia = datas.find(d => temDadosNoDia(d)) || data;
+        const amostrasDoResumo = intervalo
+            ? amostrasDoIntervalo
+            : historico.porData.get(dataReferencia) || [];
+        const kpisGold = intervalo
+            ? null
+            : await carregarKpisGold(mac, dataReferencia, controle.signal);
+
+        const kpis = intervalo
+            ? calcularKpisDoIntervalo(amostrasDoResumo)
+            : calcularKpis(amostrasDoResumo, kpisGold);
+        const top5Recursos = calcularTop5Recursos(amostrasDoResumo);
+        const comparacao = compararMomentos(amostrasDoResumo);
+        // Os gráficos só precisam do histórico dos processos que aparecem no ranking.
+        const identidadesTop5 = new Set(top5Recursos.map(
+            processo => `${processo.nome || "desconhecido"} | PID ${processo.pid || "--"}`
+        ));
+        const processosParaGraficos = amostrasDoIntervalo
+            .filter(amostra => identidadesTop5.has(
+                `${amostra.nome || "desconhecido"} | PID ${amostra.pid || "--"}`
+            ))
+            .map(amostra => ({
+                timestamp: amostra.timestamp,
+                pid: amostra.pid,
+                nome: amostra.nome,
+                usuario: amostra.usuario,
+                cpu: amostra.cpu,
+                memoria: amostra.memoria,
+                rssBytes: amostra.rssBytes,
+                valido: amostra.valido,
+                memoriaValida: amostra.memoriaValida
+            }));
+
+        return {
+            mac,
+            data: dataReferencia,
+            dataConsulta: data,
+            dias,
+            periodo: intervalo
+                ? {
+                    inicio: new Date(intervalo.inicio).toISOString(),
+                    fim: new Date(intervalo.fim).toISOString()
+                }
+                : { inicio: datas[datas.length - 1], fim: datas[0] },
+            diasComDados: datas.filter(temDadosNoDia).length,
+            diasComErro: historico.diasComErro,
+            diasSemDados: intervalo
+                ? Math.max(0, dias - datas.filter(temDadosNoDia).length - historico.diasComErro)
+                : historico.diasSemDados,
+            lotesComErro: historico.lotesComErro,
+            consultaInterrompida: historico.consultaInterrompida || controle.signal.aborted,
+            limiares,
+            kpis,
+            top5Recursos,
+            comparacao,
+            total: amostrasDoIntervalo.length,
+            ultimaColeta: amostrasDoIntervalo.length > 0
+                ? amostrasDoIntervalo[amostrasDoIntervalo.length - 1].timestamp
+                : null,
+            processos: processosParaGraficos
+        };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 module.exports = {
     normalizarAmostra,
     carregarAmostras,
+    carregarAmostrasPeriodo,
+    datasDoPeriodo,
+    normalizarDias,
     resolverLimites,
     calcularKpis,
+    calcularKpisDoIntervalo,
     calcularReiniciandoLoop,
     calcularTop5Recursos,
     obterSerie,

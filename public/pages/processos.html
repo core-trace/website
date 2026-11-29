@@ -10,9 +10,11 @@
     <link rel="stylesheet" href="../css/fonts.css">
     <link rel="stylesheet" href="../css/global.css">
     <link rel="stylesheet" href="../css/navbarDashboard.css">
+    <link rel="stylesheet" href="../css/dashboardPadrao.css">
     <link rel="stylesheet" href="../css/processo.css">
     <script src="../scripts/navbarDashboard.js" defer></script>
     <script src="../scripts/vendor/chart.umd.js" defer></script>
+    <script src="../scripts/processosAgregacao.js" defer></script>
     <script src="../scripts/processos.js" defer></script>
 </head>
 
@@ -67,7 +69,10 @@
             <!-- Cabeçalho da página (trilha, título, subtítulo, status, timestamp placeholder) -->
             <section class="processos-cabecalho" aria-label="Identificação da página">
                 <div class="processos-marca">
-                    <span class="processos-trilha">MONITORAMENTO / PROCESSOS</span>
+                    <div class="ct-trilha">
+                        Monitoramento <span>/</span> Dashboards <span>/</span>
+                        <strong>Processos</strong>
+                    </div>
                     <h1 class="processos-titulo">Dashboard de Processos</h1>
                     <p class="processos-subtitulo">Investigue o comportamento dos processos.</p>
                 </div>
@@ -96,7 +101,7 @@
                                 <svg viewBox="0 0 24 24" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="2" d="M20 11a8 8 0 1 0-2.3 5.7"/><polyline fill="none" stroke="currentColor" stroke-width="2" points="20 4 20 11 13 11"/></svg>
                             </div>
                             <div class="kpi-conteudo">
-                                <p class="kpi-rotulo">Processos reiniciando em loop</p>
+                                <p class="kpi-rotulo" id="kpi-loop-rotulo">Processos reiniciando em loop</p>
                                 <p class="kpi-valor" id="kpi-loop">--</p>
                                 <p class="kpi-subtitulo" id="kpi-loop-sub">Carregando capturas...</p>
                             </div>
@@ -106,7 +111,7 @@
                                 <svg viewBox="0 0 24 24" width="18" height="18"><rect x="3" y="6" width="18" height="12" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><line x1="7" y1="10" x2="7" y2="14" stroke="currentColor" stroke-width="2"/><line x1="12" y1="10" x2="12" y2="14" stroke="currentColor" stroke-width="2"/><line x1="17" y1="10" x2="17" y2="14" stroke="currentColor" stroke-width="2"/></svg>
                             </div>
                             <div class="kpi-conteudo">
-                                <p class="kpi-rotulo">Pico de memória</p>
+                                <p class="kpi-rotulo" id="kpi-pico-memoria-rotulo">Pico de memória</p>
                                 <p class="kpi-valor" id="kpi-pico-memoria">--</p>
                                 <p class="kpi-subtitulo" id="kpi-pico-memoria-sub">Carregando capturas...</p>
                             </div>
@@ -116,7 +121,7 @@
                                 <svg viewBox="0 0 24 24" width="18" height="18"><rect x="5" y="5" width="14" height="14" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9" y="9" width="6" height="6" fill="none" stroke="currentColor" stroke-width="2"/><line x1="9" y1="2" x2="9" y2="5" stroke="currentColor" stroke-width="2"/><line x1="15" y1="2" x2="15" y2="5" stroke="currentColor" stroke-width="2"/><line x1="9" y1="19" x2="9" y2="22" stroke="currentColor" stroke-width="2"/><line x1="15" y1="19" x2="15" y2="22" stroke="currentColor" stroke-width="2"/></svg>
                             </div>
                             <div class="kpi-conteudo">
-                                <p class="kpi-rotulo">Pico de CPU</p>
+                                <p class="kpi-rotulo" id="kpi-pico-cpu-rotulo">Pico de CPU</p>
                                 <p class="kpi-valor" id="kpi-pico-cpu">--</p>
                                 <p class="kpi-subtitulo" id="kpi-pico-cpu-sub">Carregando capturas...</p>
                             </div>
@@ -144,9 +149,6 @@
                                 </tbody>
                             </table>
                         </div>
-                        <p class="top5-nota" id="top5-nota">
-                            Os valores consideram apenas leituras válidas (status "ok") do dia selecionado.
-                        </p>
                     </article>
                 </section>
                 <!-- Histórico de consumo por processo (esqueleto) -->
@@ -162,17 +164,43 @@
                                             <option value="60">1 hora</option>
                                             <option value="360">6 horas</option>
                                             <option value="1440">24 horas</option>
-                                            <option value="10080">7 dias</option>
-                                            <option value="43200" selected>30 dias</option>
+                                            <option value="10080" selected>7 dias</option>
+                                            <option value="personalizado">Personalizado</option>
                                         </select>
+                                    </div>
+                                    <div class="periodo-personalizado" id="periodo-personalizado" hidden>
+                                        <div class="periodo-personalizado__campos">
+                                            <label class="periodo-personalizado__campo" for="data-inicio-personalizado">
+                                                <span>Data inicial</span>
+                                                <input id="data-inicio-personalizado" type="date" required>
+                                            </label>
+                                            <label class="periodo-personalizado__campo" for="hora-inicio-personalizado">
+                                                <span>Horário inicial</span>
+                                                <input id="hora-inicio-personalizado" type="time" value="00:00" required>
+                                            </label>
+                                            <label class="periodo-personalizado__campo" for="data-fim-personalizado">
+                                                <span>Data final</span>
+                                                <input id="data-fim-personalizado" type="date" required>
+                                            </label>
+                                            <label class="periodo-personalizado__campo" for="hora-fim-personalizado">
+                                                <span>Horário final</span>
+                                                <input id="hora-fim-personalizado" type="time" value="23:59" required>
+                                            </label>
+                                        </div>
+                                        <p class="periodo-personalizado__ajuda">
+                                            Escolha datas e horários. O intervalo pode abranger até 31 dias.
+                                        </p>
+                                        <p class="periodo-personalizado__erro" id="periodo-personalizado-erro" role="alert" hidden></p>
+                                        <div class="periodo-personalizado__acoes">
+                                            <button class="periodo-personalizado__botao periodo-personalizado__botao--secundario" id="cancelar-periodo-personalizado" type="button">Cancelar</button>
+                                            <button class="periodo-personalizado__botao periodo-personalizado__botao--primario" id="aplicar-periodo-personalizado" type="button">Aplicar período</button>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
                         </header>
                         <div class="card-meta">
                             <span class="meta-chip meta-chip--processo" id="meta-processo">--</span>
-                            <span class="meta-chip" id="meta-usuario">--</span>
-                            <span class="meta-chip meta-chip--status" id="meta-status">--</span>
                         </div>
                         <div class="alerta-banner" id="alerta-banner" hidden>
                             <span class="alerta-destaque" aria-hidden="true"></span>
@@ -183,7 +211,21 @@
                                 <div class="grafico-rotulo">CPU do processo</div>
                                 <div class="grafico-valor-atual" id="grafico-cpu-valor">--</div>
                                 <div class="grafico-area">
-                                    <canvas id="grafico-cpu-area" role="img" aria-label="CPU do processo"></canvas>
+                                    <canvas id="grafico-cpu-area" role="img" aria-label="Tendência do uso de CPU do processo"></canvas>
+                                </div>
+                                <div class="grafico-referencias" id="grafico-cpu-referencias" aria-label="Resumo do gráfico de CPU" hidden>
+                                    <span class="grafico-referencia" id="ancora-serie-cpu">
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--cpu" aria-hidden="true"></span>
+                                        CPU média por intervalo
+                                    </span>
+                                    <span class="grafico-referencia" id="ancora-media-cpu">
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--media" aria-hidden="true"></span>
+                                        Média no período <strong id="valor-media-cpu">--</strong>
+                                    </span>
+                                    <span class="grafico-referencia" id="ancora-pico-cpu" hidden>
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--pico-cpu" aria-hidden="true"></span>
+                                        Pico <strong id="valor-pico-cpu">--</strong>
+                                    </span>
                                 </div>
                                 <figcaption class="grafico-caption" id="grafico-cpu-caption">--</figcaption>
                             </figure>
@@ -192,6 +234,24 @@
                                 <div class="grafico-valor-atual" id="grafico-memoria-valor">--</div>
                                 <div class="grafico-area">
                                     <canvas id="grafico-memoria-area" role="img" aria-label="Memória RSS"></canvas>
+                                </div>
+                                <div class="grafico-referencias" id="grafico-memoria-referencias" aria-label="Resumo do gráfico de memória" hidden>
+                                    <span class="grafico-referencia" id="ancora-serie-memoria">
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--memoria" aria-hidden="true"></span>
+                                        Uso médio por intervalo
+                                    </span>
+                                    <span class="grafico-referencia" id="ancora-media-memoria">
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--media" aria-hidden="true"></span>
+                                        Média no período <strong id="valor-media-memoria">--</strong>
+                                    </span>
+                                    <span class="grafico-referencia" id="ancora-pico-memoria" hidden>
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--pico-memoria" aria-hidden="true"></span>
+                                        Pico <strong id="valor-pico-memoria">--</strong>
+                                    </span>
+                                    <span class="grafico-referencia" id="ancora-reinicio-memoria">
+                                        <span class="grafico-referencia-amostra grafico-referencia-amostra--reinicio" aria-hidden="true"></span>
+                                        Reinício detectado
+                                    </span>
                                 </div>
                                 <figcaption class="grafico-caption" id="grafico-memoria-caption">--</figcaption>
                             </figure>

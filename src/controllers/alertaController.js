@@ -12,7 +12,7 @@ async function listarServidores(req, res) {
 
     try {
         const dados = await alertaService.obterAlertasServidores(idEmpresa, idUsuario, fonte);
-        res.set("X-Alertas-Fonte", fonte);
+        res.set("X-Alertas-Fonte", process.env.DASHBOARD_DATA_SOURCE || fonte);
         return res.status(200).json(dados);
     } catch (erro) {
         console.error("Erro ao carregar alertas dos servidores:", erro);

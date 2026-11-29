@@ -4,6 +4,7 @@ const path = require("node:path");
 const raiz = path.resolve(__dirname, "../../data/docker");
 
 function local(req) {
+    if (process.env.DASHBOARD_DATA_SOURCE) return false;
     if (req.query.dashboard !== "docker") return false;
     const fonte = process.env.DOCKER_DATA_SOURCE || "s3";
     if (!["s3", "local"].includes(fonte)) throw new Error("DOCKER_DATA_SOURCE deve ser local ou s3.");

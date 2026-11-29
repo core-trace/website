@@ -1,3 +1,4 @@
+const fonteDados = require("../services/fonteDadosService");
 const dockerFonte = require("../services/dockerFonteService");
 const s3Model = require("../models/s3Model");
 
@@ -31,8 +32,9 @@ async function listarArquivos(req, res) {
         const arquivos = periodo ? (usarLocal ? await dockerFonte.listarPeriodo(prefixo, inicio, fim)
             : await s3Model.listarPeriodoDocker(prefixo, inicio, fim)) : usarLocal ? await dockerFonte.listar(prefixo, pastas)
             : pastas ? await s3Model.listarPastasDocker(prefixo) : await s3Model.listarResumosS3(prefixo);
-        if (req.query.dashboard === "docker") res.set("X-Docker-Fonte", usarLocal ? "local" : "s3");
+        if (req.query.dashboard === "docker") res.set("X-Docker-Fonte", usarLocal || fonteDados.local() ? "local" : "s3");
         if (usarLocal) await dockerFonte.referencia(res);
+        else if (fonteDados.local() && process.env.DATA_DEMO_FIXA) res.set("X-Docker-Referencia", `${process.env.DATA_DEMO_FIXA}T${process.env.HORA_DEMO_FIXA || "20:30"}:00-03:00`);
 
         if (req.query.dashboard === "docker") res.set("Server-Timing", `fonte;dur=${(performance.now() - inicioOperacao).toFixed(1)}`);
         return res.status(200).json(arquivos);
@@ -64,7 +66,7 @@ async function buscarConteudo(req, res) {
 
         const inicioOperacao = performance.now();
         const usarLocal = dockerFonte.local(req);
-        if (req.query.dashboard === "docker") res.set("X-Docker-Fonte", usarLocal ? "local" : "s3");
+        if (req.query.dashboard === "docker") res.set("X-Docker-Fonte", usarLocal || fonteDados.local() ? "local" : "s3");
         const conteudo = usarLocal ? await dockerFonte.ler(nomeArquivo) : await s3Model.buscarConteudoS3(nomeArquivo);
 
         if (req.query.dashboard === "docker") res.set("Server-Timing", `fonte;dur=${(performance.now() - inicioOperacao).toFixed(1)}`);

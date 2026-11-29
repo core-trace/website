@@ -3,3 +3,5 @@ node_modules
 .env
 docs
 scripts/exportados/
+# Backup local do bucket (não versionar dados de captura).
+data/client/

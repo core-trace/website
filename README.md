@@ -385,3 +385,34 @@ Cada entrada em `requisicoes` registra o tempo total da chamada e `servidorMs`,
 informado por `Server-Timing`. Este último mede a leitura/listagem no servidor
 (incluindo a espera pela fonte); a diferença também inclui transferência e
 processamento no navegador, não somente latência de rede.
+
+### Todas as dashboards com o backup local do bucket
+
+A variável `DASHBOARD_DATA_SOURCE` em `.env.dev` seleciona a fonte das leituras da
+Gold para Geral, Servidores, Alertas, Perfis/billing, Docker e Processos:
+
+```dotenv
+DASHBOARD_DATA_SOURCE=local
+DATA_DEMO_FIXA=2026-11-27
+HORA_DEMO_FIXA=20:30
+```
+
+Extraia os JSONs de `client/resumos/` e `client/lotes/` do backup para
+`data/client/resumos/` e `data/client/lotes/`, preservando os nomes das pastas.
+Não inclua a pasta externa do ZIP no caminho. O backup de 27/11 já foi extraído
+nesta instalação; são aproximadamente 1,6 GB, ignorados pelo Git. Não é necessário
+manifesto. Os arquivos são lidos sem modificar seus valores ou datas.
+
+Reinicie com `npm start` após mudar o `.env.dev`. Para voltar à AWS, use
+`DASHBOARD_DATA_SOURCE=s3`; limpe `DATA_DEMO_FIXA` e `HORA_DEMO_FIXA` para acompanhar
+o dia atual. A data fixa é independente da fonte e permite consultar o cenário
+histórico do backup. Períodos escolhidos nas telas precisam existir nos arquivos.
+
+A configuração global prevalece sobre `DOCKER_DATA_SOURCE` e sobre a opção local
+antiga de Alertas. Se ficar vazia, os comportamentos anteriores continuam válidos.
+No modo global local, Alertas usa os lotes completos, com o mesmo processamento
+do S3. Não há fallback para AWS se faltar um arquivo local.
+
+MySQL continua necessário para login, cadastros, perfis e limites; Jira e outros
+serviços externos continuam usando suas integrações. Esta opção troca apenas a
+fonte dos documentos do bucket, não cria dados de billing ou cadastros ausentes.

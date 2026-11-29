@@ -1,10 +1,11 @@
+const { criarCliente } = require("./fonteDadosService");
 // Busca no S3 os resumos diarios que o pipeline Python (repositorio scripts-captura)
 // gera para cada servidor, em client/resumos/maquina=<MAC>/data=<DIA>/resumo.json.
-const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
+const { GetObjectCommand } = require("@aws-sdk/client-s3");
 
 // As credenciais da AWS vem da cadeia padrao do SDK (variaveis de ambiente ou
 // ~/.aws/credentials) - nao precisamos configurar nada aqui.
-const s3 = new S3Client({});
+const s3 = criarCliente({});
 
 const NOME_BUCKET = process.env.BUCKET_DADOS_GOLD;
 

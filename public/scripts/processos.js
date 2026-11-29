@@ -32,7 +32,6 @@
     // Valores dos gráficos
     const cpuValor = document.getElementById("grafico-cpu-valor");
     const cpuCaption = document.getElementById("grafico-cpu-caption");
-    const cpuTempoElevado = document.getElementById("cpu-tempo-elevado");
     const memoriaValor = document.getElementById("grafico-memoria-valor");
     const memoriaCaption = document.getElementById("grafico-memoria-caption");
 
@@ -58,7 +57,7 @@
     let momentoASelecionado = null;
     let momentoBSelecionado = null;
     // Em minutos. null = sem recorte (todos os pontos disponíveis).
-    let periodoAtual = 10080;
+    let periodoAtual = 43200;
     let processoEmFoco = null;
 
     // O período inteiro é buscado em uma única chamada ao backend.
@@ -83,7 +82,6 @@
         try {
             const d = new Date(dataIso);
             return d.toLocaleString("pt-BR", {
-                timeZone: "America/Sao_Paulo",
                 day: "2-digit",
                 month: "2-digit",
                 year: "numeric",
@@ -114,8 +112,8 @@
     }
 
     /**
-     * Recorte dos gráficos: últimos N minutos a partir da última captura carregada.
-     * Null significa período inteiro. Os KPIs e a tabela não usam este limite.
+     * Recorte dos gráficos: últimos N minutos a partir da última captura do dia.
+     * Null significa dia inteiro. Os KPIs e a tabela não usam este limite.
      */
     function limiteDoPeriodo() {
         if (periodoAtual == null) return null;
@@ -142,29 +140,17 @@
         return `${caminho}?${params.toString()}`;
     }
 
+    function extrairValorLeitura(leitura) {
+        if (leitura == null) return null;
+        if (typeof leitura === "number") return leitura;
+        if (typeof leitura === "object" && leitura.valor !== undefined) return leitura.valor;
+        return null;
+    }
+
     function formatarPercentual(valor) {
         const numero = Number(valor);
         if (!Number.isFinite(numero)) return "--";
         return `${numero.toFixed(1).replace(".", ",")}%`;
-    }
-
-    // Durações vêm da agregação em milissegundos; aqui ausência não é zero.
-    function formatarDuracao(milisegundos) {
-        const numero = Number(milisegundos);
-        if (!Number.isFinite(numero)) return "--";
-        const totalSegundos = Math.max(0, Math.round(numero / 1000));
-        if (totalSegundos === 0) return "0 min";
-
-        const dias = Math.floor(totalSegundos / 86400);
-        const horas = Math.floor((totalSegundos % 86400) / 3600);
-        const minutos = Math.floor((totalSegundos % 3600) / 60);
-        const segundos = totalSegundos % 60;
-        const partes = [];
-        if (dias) partes.push(`${dias} d`);
-        if (horas) partes.push(`${horas} h`);
-        if (minutos) partes.push(`${minutos} min`);
-        if (segundos) partes.push(`${segundos} s`);
-        return partes.join(" ");
     }
 
     function formatarBytes(valor) {
@@ -180,12 +166,12 @@
         return `${item.nome} (PID ${item.pid != null ? item.pid : "--"})`;
     }
 
-    // Mesma chave usada no service: nome + PID e criação quando o lote a traz.
-    function chaveProcesso(item) {
-        const nome = item && item.nome ? item.nome : "desconhecido";
-        const pid = item && item.pid != null ? item.pid : "--";
-        const createTime = item && item.createTime ? item.createTime : "";
-        return `${nome}|${pid}|${createTime}`;
+    // O pico da Gold é do dia inteiro; só faz sentido marcá-lo se for o processo aberto.
+    function picoDoProcesso(pico, nomeProcesso, pid) {
+        if (!pico || pico.pid == null) return null;
+        if (String(pico.pid) !== String(pid)) return null;
+        if (pico.nome && pico.nome !== nomeProcesso) return null;
+        return pico;
     }
 
     function definirTexto(elemento, texto) {
@@ -239,17 +225,10 @@
         processoEmFoco = null;
         definirTexto(cpuValor, "--");
         definirTexto(cpuCaption, "--");
-        definirTexto(cpuTempoElevado, "--");
         definirTexto(memoriaValor, "--");
         definirTexto(memoriaCaption, "--");
-        definirTexto(metaProcesso, "--");
-        definirTexto(metaUsuario, "--");
-        definirTexto(metaStatus, "--");
-        tbodyTop5Recursos.querySelectorAll("tr.linha-ativa").forEach(linha => {
-            linha.classList.remove("linha-ativa");
-        });
-        atualizarGraficoCpu([], "--");
-        atualizarGraficoMemoria([], [], "--", null);
+        atualizarGrafico("grafico-cpu-area", [], "CPU", COR_GRAFICO.cpu);
+        atualizarGrafico("grafico-memoria-area", [], "RAM", COR_GRAFICO.memoria);
     }
 
     // ------------------------------------------------------------------
@@ -257,15 +236,7 @@
     // ------------------------------------------------------------------
     const FONTE_GRAFICO = { family: "Poppins", size: 12 };
     const COR_TEXTO_GRAFICO = "#4b4350";
-    const COR_GRAFICO = { memoria: "#477da7" };
-
-    // Ordem e chaves vêm da agregação; cores e rótulos são só apresentação.
-    const FAIXAS_CPU_VISUAL = {
-        ate25: { rotulo: "Até 25%", cor: "#c9d2dc" },
-        ate50: { rotulo: "25% a 50%", cor: "#e8a100" },
-        ate75: { rotulo: "50% a 75%", cor: "#a96808" },
-        acima75: { rotulo: "Acima de 75%", cor: "#cc0301" }
-    };
+    const COR_GRAFICO = { cpu: "#cc0301", memoria: "#477da7" };
 
     function numeroGrafico(valor) {
         return Number(valor).toLocaleString("pt-BR", { maximumFractionDigits: 2 });
@@ -289,6 +260,119 @@
         });
     }
 
+    function pontosDoGrafico(pontos) {
+        return pontos
+            .map(p => ({ x: Date.parse(p.t), y: Number(p.v) }))
+            .filter(p => Number.isFinite(p.x) && Number.isFinite(p.y))
+            .sort((a, b) => a.x - b.x);
+    }
+
+    function configuracaoComum(serie, limiares = {}) {
+        const instantes = serie.map(p => p.x);
+        const inicio = instantes[0];
+        const fim = instantes[instantes.length - 1];
+        // Eixo linear precisa de limites distintos; uma leitura única ganha 30 s para cada lado.
+        const mesmoInstante = inicio != null && inicio === fim;
+        const maisDeUmDia = inicio != null && (fim - inicio) >= 86400000;
+
+        const pluginLimites = {
+            id: "limitesGrafico",
+            afterDraw: grafico => {
+                const ctx = grafico.ctx;
+                const yAxe = grafico.scales.y;
+                const xAxe = grafico.scales.x;
+                if (!yAxe || !xAxe) return;
+
+                ctx.save();
+                ctx.font = "600 11px Poppins, sans-serif";
+                ctx.textBaseline = "middle";
+                ctx.textAlign = "left";
+
+                const desenharLinhaLabel = (valor, texto, cor) => {
+                    if (valor == null) return;
+                    const yPixel = yAxe.getPixelForValue(valor);
+                    const xPixel = xAxe.getPixelForValue(xAxe.min) + 6;
+                    if (yPixel == null || xPixel == null) return;
+
+                    // Fundo branco para legibilidade
+                    const medida = ctx.measureText(texto);
+                    ctx.fillStyle = "#ffffff";
+                    ctx.fillRect(xPixel - 3, yPixel - 8, medida.width + 6, 16);
+
+                    // Texto
+                    ctx.fillStyle = cor;
+                    ctx.fillText(texto, xPixel, yPixel);
+                    ctx.restore();
+                };
+
+                if (limiares.critico != null) {
+                    ctx.save();
+                    desenharLinhaLabel(limiares.critico, "Uso Severo (Critico)", "#cc0301");
+                    ctx.restore();
+                }
+                if (limiares.atencao != null) {
+                    ctx.save();
+                    desenharLinhaLabel(limiares.atencao, "Uso medio-alto (Atencao)", "#e8a100");
+                    ctx.restore();
+                }
+
+                ctx.restore();
+            }
+        };
+
+        return {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            locale: "pt-BR",
+            interaction: { mode: "index", intersect: false },
+            plugins: {
+                legend: { display: false },
+                tooltip: {
+                    titleFont: { size: 13, family: "Poppins" },
+                    bodyFont: { size: 13, family: "Poppins" },
+                    padding: 10,
+                    callbacks: {
+                        title: itens => dataHoraGrafico(itens[0].parsed.x),
+                        label: contexto => `${contexto.dataset.label}: ${numeroGrafico(contexto.parsed.y)}%`
+                    }
+                },
+                ...(limiares && (limiares.atencao != null || limiares.critico != null)
+                    ? { limitesGrafico: pluginLimites }
+                    : {})
+            },
+            scales: {
+                x: {
+                    type: "linear",
+                    ...(inicio != null
+                        ? { min: mesmoInstante ? inicio - 30000 : inicio, max: mesmoInstante ? fim + 30000 : fim }
+                        : {}),
+                    grid: { display: false },
+                    border: { display: false },
+                    ticks: {
+                        maxTicksLimit: 4,
+                        maxRotation: 0,
+                        callback: valor => maisDeUmDia ? dataHoraGrafico(valor) : horarioGrafico(valor),
+                        color: COR_TEXTO_GRAFICO,
+                        font: FONTE_GRAFICO
+                    }
+                },
+                y: {
+                    min: 0,
+                    // CPU de processo pode ultrapassar 100% em servidor multinúcleo.
+                    suggestedMax: 100,
+                    border: { display: false },
+                    grid: { color: "#d6dbe3" },
+                    ticks: {
+                        maxTicksLimit: 4,
+                        callback: valor => `${numeroGrafico(valor)}%`,
+                        color: COR_TEXTO_GRAFICO,
+                        font: FONTE_GRAFICO
+                    }
+                }
+            }
+        };
+    }
     function destruirGraficos() {
         for (const grafico of [graficoCpu, graficoMemoria]) {
             if (grafico) grafico.destroy();
@@ -441,10 +525,13 @@
     function atualizarGraficoMemoria(pontos, eventos, rotulo, passoMinutos, fator = 1) {
         if (typeof Chart === "undefined") return;
 
-        const canvas = document.getElementById("grafico-memoria-area");
+        const canvas = document.getElementById(id);
         if (!canvas) return;
 
-        if (graficoMemoria) {
+        if (id === "grafico-cpu-area" && graficoCpu) {
+            graficoCpu.destroy();
+            graficoCpu = null;
+        } else if (id === "grafico-memoria-area" && graficoMemoria) {
             graficoMemoria.destroy();
             graficoMemoria = null;
         }
@@ -499,82 +586,96 @@
         const maisDeUmDia = inicio != null && fim != null && (fim - inicio) >= 86400000;
         const margemEixo = 1800000;
 
-        // Mudanças são destacadas pela direção real entre leituras observadas,
-        // sem limite fixo inventado: crescimento em coral, redução em verde.
-        function estadoPonto(indice) {
-            const atual = serie[indice];
-            if (!atual || atual.y == null) return { cor: COR_GRAFICO.memoria, raio: 0 };
-            let anterior = null;
-            for (let i = indice - 1; i >= 0; i--) {
-                if (serie[i].y != null) {
-                    anterior = serie[i].y;
-                    break;
-                }
-            }
-            if (anterior == null) return { cor: COR_GRAFICO.memoria, raio: 2 };
-            if (atual.y > anterior) return { cor: "#cc0301", raio: 4 };
-            if (atual.y < anterior) return { cor: "#17885e", raio: 4 };
-            return { cor: COR_GRAFICO.memoria, raio: 2 };
+        // Área sombreada acima do crítico: preenche entre o valor e o crítico apenas quando acima.
+        if (critico != null) {
+            const pontosSombra = serie.map(p => ({
+                x: p.x,
+                y: p.y > critico ? p.y : critico
+            }));
+            datasets.push({
+                label: "Área acima do crítico",
+                data: pontosSombra,
+                borderColor: "transparent",
+                backgroundColor: "rgba(204, 3, 1, 0.08)",
+                borderWidth: 0,
+                pointRadius: 0,
+                fill: "-1",
+                tension: 0,
+                spanGaps: false,
+                order: 0
+            });
         }
 
-        const pluginMarcadores = {
-            id: "marcadoresEventosRam",
-            afterDatasetsDraw: grafico => {
-                if (eventosValidos.length === 0) return;
-                const area = grafico.chartArea;
-                const eixoX = grafico.scales.x;
-                const ctx = grafico.ctx;
-                if (!area || !eixoX || !ctx) return;
+        // Linha horizontal do crítico
+        if (critico != null) {
+            datasets.push({
+                label: "Uso Severo (Critico)",
+                data: [{ x: primeiroX, y: critico }, { x: ultimoX, y: critico }],
+                borderColor: "#cc0301",
+                backgroundColor: "#cc0301",
+                borderWidth: 2,
+                borderDash: [6, 4],
+                pointRadius: 0,
+                pointHoverRadius: 0,
+                fill: false,
+                tension: 0,
+                spanGaps: true,
+                order: 1
+            });
+        }
 
-                ctx.save();
-                ctx.font = "600 10px Poppins, sans-serif";
-                ctx.textBaseline = "middle";
-                for (const evento of eventosValidos) {
-                    const pixel = eixoX.getPixelForValue(evento.tempo);
-                    if (pixel == null || pixel < area.left || pixel > area.right) continue;
+        // Linha horizontal de atenção
+        if (atencao != null) {
+            datasets.push({
+                label: "Uso medio-alto (Atencao)",
+                data: [{ x: primeiroX, y: atencao }, { x: ultimoX, y: atencao }],
+                borderColor: "#a96808",
+                backgroundColor: "#a96808",
+                borderWidth: 2,
+                borderDash: [6, 4],
+                pointRadius: 0,
+                pointHoverRadius: 0,
+                fill: false,
+                tension: 0,
+                spanGaps: true,
+                order: 2
+            });
+        }
 
-                    ctx.setLineDash([4, 4]);
-                    ctx.strokeStyle = "rgba(204, 3, 1, 0.45)";
-                    ctx.lineWidth = 1;
-                    ctx.beginPath();
-                    ctx.moveTo(pixel, area.top);
-                    ctx.lineTo(pixel, area.bottom);
-                    ctx.stroke();
-
-                    ctx.setLineDash([]);
-                    ctx.fillStyle = "rgba(204, 3, 1, 0.85)";
-                    const aDireita = pixel > area.right - 52;
-                    ctx.textAlign = aDireita ? "right" : "left";
-                    ctx.fillText("reinício", pixel + (aDireita ? -4 : 4), area.top + 12);
-                }
-                ctx.restore();
-            }
-        };
-
-        const dataset = {
-            label: `Utilização de RAM (${rotulo})`,
-            data: serie.map(ponto => ({ x: ponto.x, y: ponto.y })),
-            borderColor: COR_GRAFICO.memoria,
-            backgroundColor: contexto => {
-                const area = contexto.chart.chartArea;
-                if (!area) return "rgba(71, 125, 167, 0.18)";
-                const gradiente = contexto.chart.ctx.createLinearGradient(0, area.top, 0, area.bottom);
-                gradiente.addColorStop(0, "rgba(71, 125, 167, 0.32)");
-                gradiente.addColorStop(1, "rgba(71, 125, 167, 0.02)");
-                return gradiente;
-            },
-            borderWidth: 2,
-            tension: 0.25,
-            fill: "origin",
+        // Série principal do processo
+        datasets.push({
+            label: rotuloY,
+            data: serie,
+            borderColor: cor,
+            backgroundColor: cor,
+            borderWidth: 3,
+            pointRadius: 0,
+            pointHoverRadius: 4,
+            tension: 0,
             spanGaps: false,
-            pointRadius: contexto => estadoPonto(contexto.dataIndex).raio,
-            pointHoverRadius: 5,
-            pointBackgroundColor: contexto => estadoPonto(contexto.dataIndex).cor,
-            pointBorderColor: "#ffffff",
-            pointBorderWidth: 1
-        };
+            order: 3
+        });
 
-        const configuracao = {
+        // Ponto destacado da Gold: só entra se o instante existir na série aberta.
+        const instantePico = pico ? Date.parse(pico.timestamp) : NaN;
+        const valorPico = pico ? Number(pico.valor) : NaN;
+        if (Number.isFinite(instantePico) && Number.isFinite(valorPico) &&
+            serie.some(p => p.x === instantePico)) {
+            datasets.push({
+                label: `Pico ${rotuloY} · ${identidadeProcesso(pico)}`,
+                data: [{ x: instantePico, y: valorPico }],
+                borderColor: cor,
+                backgroundColor: cor,
+                pointRadius: 6,
+                pointHoverRadius: 7,
+                pointBorderColor: "#ffffff",
+                pointBorderWidth: 2,
+                showLine: false,
+                order: -1
+            });
+        }
+
+        const grafico = new Chart(canvas, {
             type: "line",
             data: { datasets: [dataset] },
             options: {
@@ -669,8 +770,8 @@
             return;
         }
         destruirGraficos();
-        atualizarGraficoCpu([], "--");
-        atualizarGraficoMemoria([], [], "--", null);
+        atualizarGrafico("grafico-cpu-area", [], "CPU", COR_GRAFICO.cpu);
+        atualizarGrafico("grafico-memoria-area", [], "RAM", COR_GRAFICO.memoria);
     }
 
     // ------------------------------------------------------------------
@@ -742,13 +843,7 @@
 
         for (const item of lista) {
             const tr = document.createElement("tr");
-            // A identidade vem do dado do ranking, não da célula exibida: o PID
-            // dentro do texto termina com ")" e não pode ser reaproveitado.
-            tr.dataset.chave = chaveProcesso(item);
-            tr.dataset.nome = item.nome || "desconhecido";
-            tr.dataset.pid = item.pid != null ? String(item.pid) : "--";
-            if (item.createTime != null) tr.dataset.createTime = String(item.createTime);
-            tr.appendChild(novaCelula(identidadeProcesso(item)));
+            tr.appendChild(novaCelula(`${item.nome || "desconhecido"} (PID ${item.pid != null ? item.pid : "--"})`));
             tr.appendChild(novaCelula(item.cpuMax != null ? item.cpuMax.toFixed(1) : "--"));
             tr.appendChild(novaCelula(item.memoriaMax != null ? item.memoriaMax.toFixed(1) : "--"));
             tr.appendChild(novaCelula(formatoBrasileiro(item.ultimoPico)));
@@ -775,11 +870,18 @@
 
         // Plota automaticamente o processo com maior CPU máxima.
         if (top5Recursos.length > 0) {
-            const primeiro = top5Recursos[0];
-            carregarHistoricoProcesso(primeiro.nome, primeiro.pid, primeiro.createTime || null);
+            carregarHistoricoProcesso(top5Recursos[0].nome, top5Recursos[0].pid);
         } else {
             limparGraficos();
         }
+
+        // Meta chips do histórico usam o mesmo pico de memória do KPI.
+        const picoMemoria = kpis && kpis.picoMemoria;
+        definirTexto(metaProcesso, picoMemoria ? identidadeProcesso(picoMemoria) : "--");
+        definirTexto(metaUsuario, picoMemoria && picoMemoria.usuario ? picoMemoria.usuario : "--");
+        definirTexto(metaStatus, picoMemoria
+            ? (picoMemoria.valor >= 90 ? "crítico" : "estável")
+            : "--");
 
         // Comparativo de momentos: usa o cálculo do service, com fallback local.
         const comparacao = dados.comparacao;
@@ -935,11 +1037,9 @@
         }
     }
 
-    function carregarHistoricoProcesso(nomeProcesso, pid, createTime = null) {
+    function carregarHistoricoProcesso(nomeProcesso, pid) {
         const filtrados = processosDoDia.filter(
-            p => (p.nome || "") === nomeProcesso &&
-                String(p.pid) === String(pid) &&
-                (createTime == null || String(p.createTime || "") === String(createTime))
+            p => (p.nome || "") === nomeProcesso && String(p.pid) === String(pid)
         );
 
         if (filtrados.length === 0) {
@@ -1049,20 +1149,24 @@
             limparGraficos();
             return;
         }
-        carregarHistoricoProcesso(processoEmFoco.nome, processoEmFoco.pid, processoEmFoco.createTime);
+        carregarHistoricoProcesso(processoEmFoco.nome, processoEmFoco.pid);
     });
 
-    // Seleção de processo no ranking: usa a identidade gravada na linha, sem
-    // depender do texto exibido (que inclui o ")" do PID).
     tbodyTop5Recursos.addEventListener("click", function (evento) {
         const linha = evento.target.closest("tr");
-        if (!linha || !linha.dataset.chave) return;
+        if (!linha) return;
 
-        carregarHistoricoProcesso(
-            linha.dataset.nome,
-            linha.dataset.pid,
-            linha.dataset.createTime || null
-        );
+        const celulaNome = linha.querySelector("td");
+        if (!celulaNome) return;
+
+        const textoNome = celulaNome.textContent.trim();
+        const pidMatch = textoNome.match(/PID\s+(\S+)/);
+        const nomeProcesso = textoNome.replace(/\s*\(PID.*/, "").trim();
+        const pid = pidMatch ? pidMatch[1] : null;
+
+        if (pid) {
+            carregarHistoricoProcesso(nomeProcesso, pid);
+        }
     });
 
     // ------------------------------------------------------------------

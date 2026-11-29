@@ -498,9 +498,7 @@ async function carregarKpisGold(mac, data, sinal = null) {
             data,
             sinal
         );
-        const valor = resumo && resumo.kpis_processos ? resumo.kpis_processos : null;
-        gravarCache(cacheKpisGold, chaveCacheLocal, valor);
-        return valor;
+        return resumo && resumo.kpis_processos ? resumo.kpis_processos : null;
     } catch (erro) {
         console.warn("Não foi possível ler kpis_processos do resumo diário:", erro.message);
         return null;
@@ -580,34 +578,19 @@ function calcularKpis(amostras, kpisGold = null) {
 }
 
 /**
- * Identidade da instância do processo: nome + PID e, quando o lote traz
- * CREATE_TIME, o instante de criação. O PID pode ser reaproveitado pelo
- * sistema operacional após um reinício, então sozinho não distingue
- * instâncias diferentes com o mesmo nome.
- */
-function chaveIdentidadeProcesso(amostra) {
-    const nome = amostra.nome || "desconhecido";
-    const pid = amostra.pid != null ? amostra.pid : "--";
-    const createTime = amostra.createTime || "";
-    return `${nome} | PID ${pid} | CREATE ${createTime}`;
-}
-
-/**
- * Agrupa amostras pela identidade da instância (nome + PID + criação, quando
- * disponível) e calcula o Top 5 processos que mais utilizam recursos no dia,
- * com base no valor máximo observado de CPU e memória. Não depende de
- * limiares de atenção/crítico.
+ * Agrupa amostras por nome + PID e calcula o Top 5 processos que mais
+ * utilizam recursos no dia, com base no valor máximo observado de CPU e
+ * memória. Não depende de limiares de atenção/crítico.
  */
 function calcularTop5Recursos(amostras) {
     const grupos = new Map();
 
     for (const a of amostras) {
-        const chave = chaveIdentidadeProcesso(a);
+        const chave = `${a.nome || "desconhecido"} | PID ${a.pid || "--"}`;
         if (!grupos.has(chave)) {
             grupos.set(chave, {
                 nome: a.nome || "desconhecido",
-                pid: a.pid != null ? a.pid : "--",
-                createTime: a.createTime || null,
+                pid: a.pid || "--",
                 cpuMax: 0,
                 memoriaMax: 0,
                 ultimoPico: null
@@ -634,7 +617,6 @@ function calcularTop5Recursos(amostras) {
     const resultado = Array.from(grupos.values()).map((g) => ({
         nome: g.nome,
         pid: g.pid,
-        createTime: g.createTime,
         cpuMax: g.cpuMax,
         memoriaMax: g.memoriaMax,
         ultimoPico: g.ultimoPico

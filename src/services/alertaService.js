@@ -3,6 +3,7 @@ const { gerarEtiquetaJira } = jiraChamadosService;
 const { S3Client, ListObjectsV2Command, GetObjectCommand } = require("@aws-sdk/client-s3");
 const servidorModel = require("../models/servidorModel");
 const resumoGoldService = require("./resumoGoldService");
+const alertaFonteLocal = require("./alertaFonteLocalService");
 
 const s3 = new S3Client({
     region: process.env.AWS_REGION || "us-east-1"
@@ -21,6 +22,16 @@ const JANELA_GRAFICO_MINUTOS = 60;
 const PASSO_GRADE_MINUTOS = 10;
 const LIMITE_SEM_DADOS_MINUTOS = 15;
 const CACHE_LOTES_MS = 5 * 60 * 1000;
+// Os lotes com metricas sao os grandes (serie completa do dia). Os pequenos so
+// trazem processos/containers. Lemos apenas o fim do arquivo: a dashboard usa
+// no maximo a ultima hora e o estado atual.
+const LOTE_MIN_BYTES_COM_METRICAS = 8 * 1024 * 1024;
+// Lotes maiores que isso sao despejos de processos/containers, sem serie de
+// metricas. Evita baixar o fim desses arquivos a toa.
+const LOTE_MAX_BYTES_COM_METRICAS = 15 * 1024 * 1024;
+// 1 MB e o menor trecho que ainda alcanca o inicio dos alertas atuais; o limite
+// extra da margem para o caso de a coleta ficar um pouco mais densa.
+const CAUDA_LOTE_BYTES = Math.round(1.1 * 1024 * 1024);
 const cachePontosMaquina = new Map();
 
 function normalizarPrefixo(prefixo) {
@@ -55,33 +66,94 @@ function streamParaTexto(stream) {
     });
 }
 
-async function lerJsonS3(chave) {
-    const resposta = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: chave }));
-    const texto = await streamParaTexto(resposta.Body);
-    return JSON.parse(texto);
-}
-
-async function listarLotesMaquina(mac, dataStr) {
-    const prefixo = `${PREFIXO_LOTES}maquina=${mac}/data=${dataStr}/`;
-    const chaves = [];
+// Uma unica listagem para o dia todo substitui uma por servidor. O tamanho
+// separa os lotes de serie temporal dos lotes de processos/containers.
+async function listarLotesDoDia(dataStr) {
+    const porMac = new Map();
     let continuationToken;
 
     do {
         const resp = await s3.send(new ListObjectsV2Command({
             Bucket: BUCKET,
-            Prefix: prefixo,
+            Prefix: PREFIXO_LOTES,
             ContinuationToken: continuationToken
         }));
 
         for (const obj of resp.Contents || []) {
-            if (obj.Key && obj.Key.endsWith("/capturas.json")) {
-                chaves.push(obj.Key);
-            }
+            if (!obj.Key || !obj.Key.endsWith("/capturas.json")) continue;
+            if (!obj.Key.includes(`/data=${dataStr}/`)) continue;
+            const found = obj.Key.match(/maquina=([^/]+)/);
+            if (!found) continue;
+            const mac = normalizarMac(found[1]);
+            if (!porMac.has(mac)) porMac.set(mac, []);
+            porMac.get(mac).push({
+                chave: obj.Key,
+                tamanho: obj.Size || 0,
+                modificadoEm: obj.LastModified ? obj.LastModified.getTime() : 0
+            });
         }
         continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
     } while (continuationToken);
 
-    return chaves.sort();
+    for (const lista of porMac.values()) {
+        lista.sort((a, b) => b.modificadoEm - a.modificadoEm);
+    }
+    return porMac;
+}
+
+// Extrai os objetos completos de "metricas" que cabem no trecho final lido.
+// O arquivo e um JSON de uma unica linha, entao nao da para usar JSON.parse
+// direto no fragmento: delimitamos cada objeto com balanceamento de chaves.
+function extrairRegistrosDaCauda(texto) {
+    const fimArray = texto.indexOf('], "processos"');
+    if (fimArray < 0) return [];
+
+    const trecho = texto.slice(0, fimArray);
+    const inicios = [];
+    const regex = /\{\s*"timestamp"\s*:/g;
+    let encontrado;
+    while ((encontrado = regex.exec(trecho)) !== null) inicios.push(encontrado.index);
+
+    const registros = [];
+    for (const inicio of inicios) {
+        let nivel = 0;
+        let fimObjeto = -1;
+        let dentroString = false;
+        let escapado = false;
+
+        for (let pos = inicio; pos < trecho.length; pos += 1) {
+            const caractere = trecho[pos];
+            if (dentroString) {
+                if (escapado) escapado = false;
+                else if (caractere === "\\") escapado = true;
+                else if (caractere === '"') dentroString = false;
+                continue;
+            }
+            if (caractere === '"') { dentroString = true; continue; }
+            if (caractere === "{") nivel += 1;
+            else if (caractere === "}") {
+                nivel -= 1;
+                if (nivel === 0) { fimObjeto = pos + 1; break; }
+            }
+        }
+        if (fimObjeto < 0) continue;
+        try {
+            registros.push(JSON.parse(trecho.slice(inicio, fimObjeto)));
+        } catch (erro) {
+            // Fragmento incompleto na borda do range: ignora e mantem os demais.
+        }
+    }
+    return registros;
+}
+
+async function lerMetricasDaCauda(chave) {
+    const resposta = await s3.send(new GetObjectCommand({
+        Bucket: BUCKET,
+        Key: chave,
+        Range: `bytes=-${CAUDA_LOTE_BYTES}`
+    }));
+    const texto = await streamParaTexto(resposta.Body);
+    return extrairRegistrosDaCauda(texto);
 }
 
 function extrairLeituras(no, destino = new Map()) {
@@ -263,54 +335,81 @@ function montarGradeTempo(agora) {
     return slots;
 }
 
-async function obterAlertasServidores(idEmpresa, idUsuario) {
+async function obterAlertasServidores(idEmpresa, idUsuario, fonte = "s3") {
+    const usarLocal = fonte === "local";
     const servidoresBanco = await servidorModel.listarServidoresPorEmpresa(idEmpresa, idUsuario);
-    const chamados = await jiraChamadosService.obterChamadosPorEmpresa(idEmpresa, servidoresBanco);
-    const resolucaoChamados = jiraChamadosService.calcularResolucao(chamados.chamados, servidoresBanco);
+    // O Jira nao depende das capturas: inicia a busca antes de processar os lotes.
+    const chamadosPromise = jiraChamadosService.obterChamadosPorEmpresa(idEmpresa, servidoresBanco);
     const agora = resumoGoldService.agoraOuReferenciaDemo();
     const horaAtualizacao = horaFormatada(agora);
     const hoje = dataHojeLocal();
     const slots = montarGradeTempo(agora);
+    const lotesPorMac = usarLocal ? new Map() : await listarLotesDoDia(hoje);
 
     const servidoresProcessados = await Promise.all(servidoresBanco.map(async (srv) => {
         const mac = normalizarMac(srv.endereco_mac);
         const componentes = srv.componentes || [];
-        const chaveCache = `${mac}|${hoje}`;
-        const entradaCache = cachePontosMaquina.get(chaveCache);
-        const cacheValido = entradaCache && Date.now() < entradaCache.expiraEm;
+        let pontosBrutos;
+        let semResumoLocal = false;
 
-        let pontosBrutos = cacheValido ? entradaCache.pontosBrutos : [];
-
-        if (!cacheValido) {
+        if (usarLocal) {
+            // Le os resumos que a dashboard Docker ja mantem em data/docker.
+            // Sem cache para nao misturar pontos do S3 com pontos locais.
             try {
-                const chavesLotes = await listarLotesMaquina(mac, hoje);
-                const recentes = chavesLotes.slice(-6);
-                const conteudos = await Promise.all(recentes.map((chave) => lerJsonS3(chave).catch(() => null)));
+                const pontos = await alertaFonteLocal.carregarPontos(mac, hoje);
+                pontosBrutos = pontos.map((ponto) => ({
+                    ...ponto,
+                    hora: horaFormatada(new Date(ponto.ts))
+                }));
+            } catch (erroLocal) {
+                console.warn(`[Alertas locais] Sem resumo disponível para ${mac}:`, erroLocal.message);
+                pontosBrutos = [];
+            }
+            // Servidor sem arquivo local nao entra na resposta: "sem dados" seria
+            // um estado falso, ja que a fonte local e que nao tem o registro.
+            if (!pontosBrutos.length) semResumoLocal = true;
+        } else {
+            const chaveCache = `${mac}|${hoje}`;
+            const entradaCache = cachePontosMaquina.get(chaveCache);
+            const cacheValido = entradaCache && Date.now() < entradaCache.expiraEm;
 
-                for (const doc of conteudos) {
-                    if (!doc || !Array.isArray(doc.metricas)) continue;
-                    for (const reg of doc.metricas) {
-                        const ts = Date.parse(reg.timestamp);
-                        if (Number.isNaN(ts)) continue;
-                        pontosBrutos.push({
-                            ts,
-                            hora: horaFormatada(new Date(ts)),
-                            leituras: extrairLeituras(reg)
-                        });
+            pontosBrutos = cacheValido ? entradaCache.pontosBrutos : [];
+
+            if (!cacheValido) {
+                try {
+                    const candidatos = (lotesPorMac.get(mac) || [])
+                        .filter((lote) => lote.tamanho >= LOTE_MIN_BYTES_COM_METRICAS
+                            && lote.tamanho <= LOTE_MAX_BYTES_COM_METRICAS);
+                    const conteudos = await Promise.all(
+                        candidatos.map((lote) => lerMetricasDaCauda(lote.chave).catch(() => []))
+                    );
+
+                    for (const registros of conteudos) {
+                        for (const reg of registros) {
+                            const ts = Date.parse(reg.timestamp);
+                            if (Number.isNaN(ts)) continue;
+                            pontosBrutos.push({
+                                ts,
+                                hora: horaFormatada(new Date(ts)),
+                                leituras: extrairLeituras(reg)
+                            });
+                        }
                     }
-                }
 
-                for (const chaveAntiga of cachePontosMaquina.keys()) {
-                    if (!chaveAntiga.endsWith(`|${hoje}`)) cachePontosMaquina.delete(chaveAntiga);
+                    for (const chaveAntiga of cachePontosMaquina.keys()) {
+                        if (!chaveAntiga.endsWith(`|${hoje}`)) cachePontosMaquina.delete(chaveAntiga);
+                    }
+                    cachePontosMaquina.set(chaveCache, {
+                        expiraEm: Date.now() + CACHE_LOTES_MS,
+                        pontosBrutos
+                    });
+                } catch (erroS3) {
+                    console.warn(`[Alertas S3] Sem lotes disponíveis para ${mac}:`, erroS3.message);
                 }
-                cachePontosMaquina.set(chaveCache, {
-                    expiraEm: Date.now() + CACHE_LOTES_MS,
-                    pontosBrutos
-                });
-            } catch (erroS3) {
-                console.warn(`[Alertas S3] Sem lotes disponíveis para ${mac}:`, erroS3.message);
             }
         }
+
+        if (semResumoLocal) return null;
 
         pontosBrutos.sort((a, b) => a.ts - b.ts);
         const ultimoPonto = pontosBrutos[pontosBrutos.length - 1] || null;
@@ -406,6 +505,7 @@ async function obterAlertasServidores(idEmpresa, idUsuario) {
             }
         }
 
+        const chamados = await chamadosPromise;
         const chamadosDoServidor = chamados.porServidor.get(String(srv.id_servidor)) || [];
         const chamadoAberto = chamadosDoServidor.find((item) => !item.concluido) || null;
         const chamado = chamadoAberto
@@ -437,6 +537,9 @@ async function obterAlertasServidores(idEmpresa, idUsuario) {
             historico
         };
     }));
+
+    const chamados = await chamadosPromise;
+    const resolucaoChamados = jiraChamadosService.calcularResolucao(chamados.chamados, servidoresBanco);
 
     return { horaAtualizacao, servidores: servidoresProcessados.filter(Boolean), resolucaoChamados };
 }

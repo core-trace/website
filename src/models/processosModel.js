@@ -13,37 +13,6 @@ const BUCKET = process.env.BUCKET_DADOS_GOLD || "bucket-coretrace";
 const PREFIXO_LOTES = "client/lotes/";
 const PREFIXO_RESUMOS = "client/resumos/";
 
-// Sem prazo explícito, uma chamada ao S3 pode ficar pendente e a rota nunca
-// responde. Lotes grandes levaram mais de 30 s no cenário real, então o prazo
-// segue o mesmo usado em dashboardPerfilService.js (90 s).
-const TEMPO_LIMITE_S3_MS = 90 * 1000;
-
-function opcoesS3(sinalExterno = null) {
-    const timeout = AbortSignal.timeout(TEMPO_LIMITE_S3_MS);
-    if (!sinalExterno) return { abortSignal: timeout };
-
-    if (typeof AbortSignal.any === "function") {
-        return { abortSignal: AbortSignal.any([sinalExterno, timeout]) };
-    }
-
-    // Fallback para versões do Node sem AbortSignal.any.
-    const controle = new AbortController();
-    const abortar = () => {
-        if (!controle.signal.aborted) controle.abort();
-    };
-    if (sinalExterno.aborted || timeout.aborted) {
-        abortar();
-    } else {
-        sinalExterno.addEventListener("abort", abortar, { once: true });
-        timeout.addEventListener("abort", abortar, { once: true });
-    }
-    return { abortSignal: controle.signal };
-}
-
-// A listagem varre os prefixos no S3; como muda pouco, fica em cache por 5 min.
-const CACHE_SERVIDORES_TTL_MS = 5 * 60 * 1000;
-let cacheServidores = null;
-
 function normalizarMac(enderecoMac) {
     return String(enderecoMac || "").trim().toUpperCase();
 }
@@ -56,10 +25,6 @@ function normalizarMac(enderecoMac) {
  * resumo diário gerado ainda.
  */
 async function listarServidores() {
-    if (cacheServidores && Date.now() - cacheServidores.tempo < CACHE_SERVIDORES_TTL_MS) {
-        return cacheServidores.macs;
-    }
-
     const macs = new Set();
 
     for (const prefixo of [PREFIXO_LOTES, PREFIXO_RESUMOS]) {
@@ -86,9 +51,7 @@ async function listarServidores() {
         } while (token);
     }
 
-    const resultado = Array.from(macs).sort();
-    cacheServidores = { tempo: Date.now(), macs: resultado };
-    return resultado;
+    return Array.from(macs).sort();
 }
 
 /**

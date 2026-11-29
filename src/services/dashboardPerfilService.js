@@ -1,6 +1,7 @@
+const { criarCliente } = require("./fonteDadosService");
 const resumoGoldService = require("./resumoGoldService");
-const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
-const s3 = new S3Client({ maxAttempts: 1 });
+const { GetObjectCommand } = require("@aws-sdk/client-s3");
+const s3 = criarCliente({ maxAttempts: 1 });
 const TEMPO_INATIVO = 15 * 60000;
 
 // Reutiliza os resumos por 30 segundos para evitar downloads repetidos.

@@ -1,12 +1,12 @@
+const { criarCliente } = require("../services/fonteDadosService");
 const {
-    S3Client,
     ListObjectsV2Command,
     GetObjectCommand
 } = require("@aws-sdk/client-s3");
 
 // Este model só conhece os caminhos Gold; decisões sobre dados parciais e cache
 // ficam no service, que consome estas operações.
-const s3 = new S3Client({
+const s3 = criarCliente({
     region: process.env.AWS_REGION || "us-east-1"
 });
 

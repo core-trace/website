@@ -1,12 +1,12 @@
+const { criarCliente } = require("../services/fonteDadosService");
 
 const {
-    S3Client,
     GetObjectCommand,
     paginateListObjectsV2
 } = require("@aws-sdk/client-s3");
 
 // Configuração AWS
-const s3 = new S3Client({
+const s3 = criarCliente({
     region: process.env.AWS_REGION || "us-east-1"
 });
 

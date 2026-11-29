@@ -1,11 +1,12 @@
+const { criarCliente } = require("./fonteDadosService");
 const jiraChamadosService = require("./jiraChamadosService");
 const { gerarEtiquetaJira } = jiraChamadosService;
-const { S3Client, ListObjectsV2Command, GetObjectCommand } = require("@aws-sdk/client-s3");
+const { ListObjectsV2Command, GetObjectCommand } = require("@aws-sdk/client-s3");
 const servidorModel = require("../models/servidorModel");
 const resumoGoldService = require("./resumoGoldService");
 const alertaFonteLocal = require("./alertaFonteLocalService");
 
-const s3 = new S3Client({
+const s3 = criarCliente({
 	region: process.env.AWS_REGION || "us-east-1"
 });
 
@@ -336,7 +337,7 @@ function montarGradeTempo(agora) {
 }
 
 async function obterAlertasServidores(idEmpresa, idUsuario, fonte = "s3") {
-	const usarLocal = fonte === "local";
+	const usarLocal = !process.env.DASHBOARD_DATA_SOURCE && fonte === "local";
 	const servidoresBanco = await servidorModel.listarServidoresPorEmpresa(idEmpresa, idUsuario);
 	// O Jira nao depende das capturas: inicia a busca antes de processar os lotes.
 	const chamadosPromise = jiraChamadosService.obterChamadosPorEmpresa(idEmpresa, servidoresBanco);

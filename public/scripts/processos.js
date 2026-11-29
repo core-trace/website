@@ -84,6 +84,7 @@
     let processoEmFoco = null;
     let variacaoNoBannerAtiva = false;
     let variacoesDoProcessoAtual = { cpu: null, memoria: null };
+    let chaveProcessoDasVariacoes = null;
 
     // O período inteiro é buscado em uma única chamada ao backend.
     const DIAS_HISTORICO = 7;
@@ -371,6 +372,12 @@
     function atualizarBannerVariacao() {
         if (!variacaoNoBannerAtiva) return;
 
+        const chaveSelecionada = processoEmFoco ? chaveProcesso(processoEmFoco) : null;
+        if (!chaveSelecionada || chaveSelecionada !== chaveProcessoDasVariacoes) {
+            if (alertaTexto.textContent.startsWith("Variação de ")) esconderErro();
+            return;
+        }
+
         const variacoes = [
             `CPU: ${formatarRotuloVariacao(variacoesDoProcessoAtual.cpu, true)}`,
             `RAM: ${formatarRotuloVariacao(variacoesDoProcessoAtual.memoria, true)}`
@@ -398,6 +405,7 @@
     function limparGraficos() {
         processoEmFoco = null;
         variacoesDoProcessoAtual = { cpu: null, memoria: null };
+        chaveProcessoDasVariacoes = null;
         limparReferenciasCpu();
         limparReferenciasMemoria();
         atualizarBannerVariacao();
@@ -1572,6 +1580,7 @@
 
         variacaoNoBannerAtiva = false;
         variacoesDoProcessoAtual = { cpu: null, memoria: null };
+        chaveProcessoDasVariacoes = null;
         // Troca de servidor: cancela a consulta anterior para que uma resposta
         // atrasada não sobrescreva a seleção atual.
         const geracao = ++geracaoCarregamento;
@@ -1594,9 +1603,6 @@
                 if (dadosRecentes && Number(dadosRecentes.total || 0) > 0) {
                     renderizar(dadosRecentes);
                     dadosRecentesRenderizados = true;
-                    mostrarStatusHistorico(
-                        `Exibindo capturas recentes enquanto carregamos o histórico de ${DIAS_HISTORICO} dias.`
-                    );
                 }
             }
 
@@ -1676,6 +1682,7 @@
         }
 
         processoEmFoco = { nome: nomeProcesso, pid };
+        chaveProcessoDasVariacoes = chaveSelecionada;
         tbodyTop5Recursos.querySelectorAll("tr").forEach(linha => {
             linha.classList.toggle("linha-ativa", linha.dataset.chave === chaveSelecionada);
         });
@@ -1755,6 +1762,7 @@
             cpu: resumoCpu.variacao,
             memoria: resumoMemoria.variacao
         };
+        chaveProcessoDasVariacoes = chaveSelecionada;
 
         // Eventos usam o timestamp original, sem perder precisão na agregação visual.
         const eventosReinicio = processosEmLoop

@@ -314,8 +314,15 @@ async function carregarDashboard() {
             return;
         }
         feedback.textContent = "Carregando status e críticos...";
-        const resposta = await fetch(url);
-        if (!resposta.ok) throw new Error("Não foi possível consultar os dados. Confira o terminal do servidor.");
+        // 202 = o servidor ainda está lendo o S3; tenta de novo sem prender a conexão.
+        let resposta;
+        for (let tentativa = 1; tentativa <= 10; tentativa++) {
+            resposta = await fetch(url);
+            if (resposta.status !== 202) break;
+            feedback.textContent = "Processando status e críticos...";
+            await new Promise(resolve => setTimeout(resolve, 3000));
+        }
+        if (!resposta.ok || resposta.status === 202) throw new Error("Não foi possível consultar os dados. Confira o terminal do servidor.");
         const dados = await resposta.json();
         perfisDashboard = dados.perfis;
         atualizarIndicadores(dados.kpis);
